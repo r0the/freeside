@@ -1,0 +1,819 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Freeside – Status</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="apple-touch-icon" href="/apple-touch-icon.svg">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f5fa;
+    --panel: #ffffff;
+    --panel-2: #f8f9fc;
+    --text: #182032;
+    --muted: #667085;
+    --border: #dfe4ee;
+    --accent: #2563eb;
+    --accent-soft: #dbe7ff;
+    --ok: #0f9d74;
+    --ok-soft: #d9f5eb;
+    --warn: #b4690e;
+    --warn-soft: #ffedcf;
+    --err: #cf2f2f;
+    --err-soft: #ffe0e0;
+    --code-bg: #eef1f7;
+    --shadow: 0 1px 2px rgba(16, 24, 40, .05), 0 8px 24px rgba(16, 24, 40, .04);
+    --radius: 14px;
+    --mem-splash: #ef5a4f;
+    --mem-rest: #55c2f2;
+    --mem-free: #dfe3e8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1220;
+      --panel: #151c2c;
+      --panel-2: #1a2235;
+      --text: #e8edf7;
+      --muted: #98a4ba;
+      --border: #29344b;
+      --accent: #6ea0ff;
+      --accent-soft: #1e3158;
+      --ok: #34d3a2;
+      --ok-soft: #123c33;
+      --warn: #f0b45a;
+      --warn-soft: #453215;
+      --err: #ff7b7b;
+      --err-soft: #4a1e22;
+      --code-bg: #1e283d;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .2), 0 10px 30px rgba(0, 0, 0, .18);
+      --mem-free: #2d3850;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    padding: 24px clamp(12px, 3vw, 36px) 48px;
+  }
+  h1, h2, h3 { margin: 0; line-height: 1.25; }
+  h1 { font-size: 24px; letter-spacing: -.02em; }
+  h2 { font-size: 15px; font-weight: 650; }
+  h3 { font-size: 13px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 22px 0 8px; }
+  h3:first-child { margin-top: 0; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 5px; font-size: 12.5px; word-break: break-all; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  button, select {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 4px 9px;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 650; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .hidden { display: none !important; }
+  header {
+    max-width: 1280px;
+    margin: 0 auto 18px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .subtitle { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+  .header-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-weight: 650;
+    font-size: 12.5px;
+    white-space: nowrap;
+    background: var(--code-bg);
+    color: var(--muted);
+  }
+  .badge.small { padding: 2px 8px; font-size: 11.5px; }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .badge.err { background: var(--err-soft); color: var(--err); }
+  .badge.accent { background: var(--accent-soft); color: var(--accent); }
+  .banner {
+    max-width: 1280px;
+    margin: 0 auto 16px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--err-soft);
+    color: var(--err);
+    font-weight: 550;
+    overflow-wrap: anywhere;
+  }
+  main { max-width: 1280px; margin: 0 auto; display: grid; gap: 16px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 16px 18px;
+    min-width: 0;
+  }
+  .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .empty { color: var(--muted); padding: 8px 0; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .035em; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.wrap { white-space: normal; overflow-wrap: anywhere; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tr.total-row td { font-weight: 650; background: var(--panel-2); }
+  tr.active-model td { background: var(--accent-soft); }
+  #overall-stats table { min-width: 1040px; }
+  #overall-stats td.wrap { min-width: 120px; overflow-wrap: normal; word-break: normal; }
+  .queued { margin-top: 12px; padding: 9px 12px; border-radius: 10px; background: var(--warn-soft); color: var(--warn); font-size: 12.5px; }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; }
+  .stat { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; min-width: 0; }
+  .stat-label { color: var(--muted); font-size: 11.5px; margin-bottom: 4px; }
+  .stat-value { font-size: 17px; font-weight: 700; letter-spacing: -.01em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .stat-value.small { font-size: 14px; }
+  .stat-hint { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  details.panel summary { cursor: pointer; font-weight: 650; }
+  .range-tabs { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .log-controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .log-controls label { display: inline-flex; gap: 5px; align-items: center; }
+  pre#splash-log { margin: 8px 0 0; padding: 12px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); overflow: auto; max-height: 460px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .memory-view { max-width: 560px; display: grid; gap: 14px; }
+  .memory-bar { display: flex; height: 22px; border-radius: 5px; overflow: hidden; background: var(--mem-free); }
+  .memory-seg { flex: 0 0 auto; min-width: 0; }
+  .memory-legend { display: grid; gap: 5px; }
+  .memory-row { display: grid; grid-template-columns: 13px minmax(0, 1fr) auto; align-items: center; gap: 10px; font-size: 15px; line-height: 1.35; }
+  .memory-dot { width: 13px; height: 13px; border-radius: 4px; display: block; }
+  .memory-label { color: var(--muted); }
+  .memory-value { font-weight: 650; font-variant-numeric: tabular-nums; }
+  .memory-meta { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 12px; }
+  .memory-meta strong { color: var(--text); font-weight: 600; }
+  .memory-total { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 2px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 15px; line-height: 1.35; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .memory-total-label { padding-left: 23px; }
+  .model-loading { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); }
+  .model-loading-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; margin-bottom: 7px; font-size: 13px; }
+  .progress { position: relative; height: 10px; border-radius: 999px; background: var(--code-bg); overflow: hidden; }
+  .progress > span { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--accent); transition: width .35s ease; }
+  .progress.indeterminate > span { width: 35%; animation: progress-slide 1.2s ease-in-out infinite; }
+  @keyframes progress-slide { from { transform: translateX(-100%); } to { transform: translateX(285%); } }
+  @media (prefers-reduced-motion: reduce) {
+    .progress > span { transition: none; }
+    .progress.indeterminate > span { animation: none; width: 100%; opacity: .45; }
+  }
+  footer { max-width: 1280px; margin: 18px auto 0; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Freeside</h1>
+    <p class="subtitle">Status · <span id="listen">–</span></p>
+  </div>
+  <div class="header-right">
+    <span id="phase" class="badge">–</span>
+    <span id="updated" class="muted">–</span>
+    <a href="/status?format=json" title="Raw data as JSON">JSON</a>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden" role="alert"></div>
+
+<main>
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Models</h2>
+      <span id="models-count" class="muted"></span>
+    </div>
+    <div id="model-loading" class="hidden"></div>
+    <div id="models-list"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Active queries</h2>
+      <span id="active-count" class="muted"></span>
+    </div>
+    <div id="active-requests"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Memory usage</h2>
+      <span id="memory-summary" class="muted"></span>
+    </div>
+    <div id="memory-chart"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Statistics &amp; timings</h2>
+    <div id="stats-grid" class="stats-grid" style="margin-top: 12px"></div>
+    <div class="panel-head" style="margin-top: 18px; margin-bottom: 0">
+      <h3 style="margin: 0">By model</h3>
+      <div class="range-tabs" id="range-tabs">
+        <button type="button" data-range="session">Session</button>
+        <button type="button" data-range="all" class="active">All time</button>
+        <button type="button" data-range="day">Day</button>
+        <button type="button" data-range="week">Week</button>
+        <button type="button" data-range="month">Month</button>
+      </div>
+    </div>
+    <div id="overall-stats" style="margin-top: 10px"></div>
+    <h3>Recent model starts</h3>
+    <div id="model-history"></div>
+    <h3>Splash engine</h3>
+    <div id="upstream-stats"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Splash log</h2>
+      <div class="log-controls">
+        <span id="splash-log-meta" class="muted"></span>
+        <label class="muted"><input type="checkbox" id="log-autoscroll" checked> Auto-scroll</label>
+        <button type="button" id="log-jump-end">Jump to end</button>
+      </div>
+    </div>
+    <pre id="splash-log">(no output yet)</pre>
+  </section>
+</main>
+
+<footer>
+  <span>Updates automatically every second.</span>
+  <span><a href="?format=json">Status as JSON</a> · freeside</span>
+</footer>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+
+  let overallRange = 'all';
+
+  function fmtDuration(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(Number(ms))) return '–';
+    const n = Math.max(0, Number(ms));
+    if (n < 1000) return `${Math.round(n)} ms`;
+    if (n < 60000) return `${(n / 1000).toFixed(n < 10000 ? 1 : 0)} s`;
+    if (n < 3600000) return `${Math.floor(n / 60000)} min ${Math.round((n % 60000) / 1000)} s`;
+    return `${Math.floor(n / 3600000)} h ${Math.floor((n % 3600000) / 60000)} min`;
+  }
+
+  function fmtBytes(bytes) {
+    if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes))) return '–';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = Math.max(0, Number(bytes));
+    let i = 0;
+    while (value >= 1000 && i < units.length - 1) {
+      value /= 1000;
+      i++;
+    }
+    return `${value.toFixed(i >= 3 ? 2 : i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  // Like macOS Activity Monitor: 1024 base, but units labeled KB/MB/GB.
+  function fmtMemoryBytes(bytes) {
+    if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes))) return '–';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = Math.max(0, Number(bytes));
+    let i = 0;
+    while (value >= 1024 && i < units.length - 1) {
+      value /= 1024;
+      i++;
+    }
+    return `${value.toFixed(i >= 3 ? 2 : i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  function fmtTokens(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return '–';
+    return Number(value).toLocaleString('en-US');
+  }
+
+  function fmtRate(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return '–';
+    return `${Number(value).toFixed(1)} tok/s`;
+  }
+
+  function fmtClock(iso) {
+    if (!iso) return '–';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleTimeString('en-GB', { hour12: false });
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return '–';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'medium' });
+  }
+
+  function phaseLabel(phase) {
+    return ({
+      stopped: 'Stopped',
+      starting: 'Starting',
+      ready: 'Ready',
+      stopping: 'Stopping',
+      failed: 'Error',
+    })[phase] || phase || 'Unknown';
+  }
+
+  function phaseClass(phase) {
+    if (phase === 'ready') return 'ok';
+    if (phase === 'starting' || phase === 'stopping') return 'warn';
+    if (phase === 'failed') return 'err';
+    return '';
+  }
+
+  function modelStateLabel(state) {
+    return ({
+      ready: 'Loaded',
+      starting: 'Starting',
+      stopping: 'Stopping',
+      failed: 'Error',
+      not_loaded: 'Not loaded',
+    })[state] || state || 'Unknown';
+  }
+
+  function modelStateClass(state) {
+    if (state === 'ready') return 'ok';
+    if (state === 'starting' || state === 'stopping') return 'warn';
+    if (state === 'failed') return 'err';
+    return '';
+  }
+
+  function badge(text, cls) {
+    return `<span class="badge small ${cls || ''}">${esc(text)}</span>`;
+  }
+
+  function fmtPercentRatio(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return '–';
+    const n = Number(value);
+    return `${(n <= 1 ? n * 100 : n).toFixed(1)} %`;
+  }
+
+  function renderModelLoading(p) {
+    const el = $('model-loading');
+    const l = p.loading;
+    if (p.phase !== 'starting' || !l) {
+      el.innerHTML = '';
+      el.classList.add('hidden');
+      delete el.dataset.sig;
+      return;
+    }
+    const step = Number(l.step);
+    const total = Number(l.totalSteps);
+    const hasProgress = l.stage === 'warming_up' && Number.isFinite(step) && Number.isFinite(total) && total > 0;
+    const rawPct = hasProgress
+      ? (Number.isFinite(Number(l.percent)) ? Number(l.percent) : (step / total) * 100)
+      : null;
+    const pct = rawPct === null ? null : Math.min(100, Math.max(0, rawPct));
+    const name = l.model || l.upstreamModel || 'model';
+    const detail = hasProgress
+      ? `Warming up · ${step} / ${total} steps · ${Math.round(pct)} %`
+      : 'Loading …';
+    const sig = `${name}|${detail}|${pct === null ? '' : pct.toFixed(1)}`;
+    if (el.dataset.sig === sig) return;
+    el.dataset.sig = sig;
+    el.classList.remove('hidden');
+    el.innerHTML = `<div class="model-loading">
+      <div class="model-loading-head">
+        <strong>Loading ${esc(name)}</strong>
+        <span class="muted">${esc(detail)}</span>
+      </div>
+      <div class="progress ${hasProgress ? '' : 'indeterminate'}" role="progressbar" aria-label="${esc(`Loading progress ${name}`)}" aria-valuemin="0" aria-valuemax="100"${pct === null ? '' : ` aria-valuenow="${Math.round(pct)}"`}>
+        <span${pct === null ? '' : ` style="width:${pct}%"`}></span>
+      </div>
+    </div>`;
+  }
+
+  function renderModels(p) {
+    const el = $('models-list');
+    const models = Array.isArray(p.models) ? p.models : [];
+    $('models-count').textContent = `${models.length} models`;
+    if (!models.length) {
+      el.innerHTML = '<div class="empty">No models configured.</div>';
+      return;
+    }
+    el.innerHTML = `<div class="table-wrap"><table>
+      <thead><tr><th>State</th><th>Name</th><th>Upstream ID</th><th>LoRA adapter</th></tr></thead>
+      <tbody>${models.map((m) => {
+        const badges = [];
+        if (m.active) badges.push(badge('Active', 'ok'));
+        if (m.current && !m.active) badges.push(badge('Current', 'accent'));
+        if (m.default) badges.push(badge('Default', 'accent'));
+        if (m.configured === false) badges.push(badge('Unconfigured', 'warn'));
+        const lora = typeof m.lora === 'string' && m.lora ? m.lora : null;
+        const loraName = lora ? (lora.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || lora) : null;
+        return `<tr class="${m.current ? 'active-model' : ''}">
+          <td>${badge(modelStateLabel(m.state), modelStateClass(m.state))}</td>
+          <td class="wrap"><strong>${esc(m.name || m.id)}</strong> ${badges.join(' ')}</td>
+          <td class="wrap"><code>${esc(m.id || '–')}</code></td>
+          <td class="wrap">${lora ? `<code title="${esc(lora)}">${esc(loraName)}</code>` : '–'}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>`;
+  }
+
+  function renderActive(p, now) {
+    const active = Array.isArray(p.active) ? p.active : [];
+    const queued = Array.isArray(p.queued) ? p.queued : [];
+    $('active-count').textContent = `${p.activeRequests ?? active.length} active · ${p.queuedRequests ?? 0} queued`;
+    if (!active.length) {
+      $('active-requests').innerHTML = '<div class="empty">No active queries.</div>';
+    } else {
+      $('active-requests').innerHTML = `<div class="table-wrap"><table>
+        <thead><tr><th>Request</th><th>Method</th><th>Path</th><th class="num">Input size</th><th class="num">Cached</th><th>Effort</th><th>Client</th><th>Start</th><th class="num">Duration</th></tr></thead>
+        <tbody>${active.map((r) => {
+          const startedMs = Date.parse(r.startedAt);
+          const duration = Number.isFinite(startedMs) ? Math.max(r.durationMs || 0, now - startedMs) : (r.durationMs || 0);
+          const splashNo = r.splashRequest ?? null;
+          const requestNo = splashNo !== null ? `#${splashNo}` : (r.id != null ? `#${r.id}` : '–');
+          const proxyNo = splashNo !== null && r.id != null && r.id !== splashNo
+            ? `<br><span class="muted">Proxy #${esc(r.id)}</span>`
+            : '';
+          const effort = typeof r.effort === 'string' && r.effort && r.effort !== 'absent' ? r.effort : '–';
+          return `<tr>
+            <td>${esc(requestNo)}${proxyNo}</td>
+            <td>${esc(r.method || '–')}</td>
+            <td class="wrap"><code>${esc(r.path || '/')}</code></td>
+            <td class="num">${esc(fmtTokens(r.tokensIn))}</td>
+            <td class="num">${esc(fmtTokens(r.cachedTokens))}</td>
+            <td>${esc(effort)}</td>
+            <td>${esc(r.client || '–')}</td>
+            <td>${esc(fmtClock(r.startedAt))}</td>
+            <td class="num">${esc(fmtDuration(duration))}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>`;
+    }
+    if (queued.length) {
+      const text = queued.map((q) => `${q.count}× ${q.model}${q.oldestWaitMs ? ` (oldest ${fmtDuration(q.oldestWaitMs)})` : ''}`).join(', ');
+      $('active-requests').insertAdjacentHTML('beforeend', `<div class="queued"><strong>Queue:</strong> ${esc(text)}</div>`);
+    }
+  }
+
+  function renderAggregateTable(el, agg, emptyText) {
+    if (!agg || !agg.byModel || !Object.keys(agg.byModel).length) {
+      el.innerHTML = `<div class="empty">${esc(emptyText)}</div>`;
+      return;
+    }
+    const row = (name, c, cls = '') => `<tr class="${cls}">
+      <td class="wrap">${esc(name)}</td>
+      <td class="num">${esc(c.requests ?? 0)}</td>
+      <td class="num">${esc(c.succeeded ?? 0)}</td>
+      <td class="num">${esc(c.failed ?? 0)}</td>
+      <td class="num">${esc(c.aborted ?? 0)}</td>
+      <td class="num">${esc(fmtTokens(c.tokensIn))}</td>
+      <td class="num">${esc(fmtTokens(c.tokensOut))}</td>
+      <td class="num">${esc(fmtDuration(c.ttftAvgMs))}</td>
+      <td class="num">${esc(fmtRate(c.prefillTokPerSec))}</td>
+      <td class="num">${esc(fmtRate(c.decodeTokPerSec))}</td>
+      <td class="num">${esc(fmtDuration(c.avgDurationMs))}</td>
+    </tr>`;
+    const rows = Object.entries(agg.byModel).map(([name, c]) => row(name, c));
+    if (agg.totals) rows.push(row('Total', agg.totals, 'total-row'));
+    el.innerHTML = `<div class="table-wrap"><table>
+      <thead><tr>
+        <th>Model</th><th class="num">Requests</th><th class="num">OK</th><th class="num">Failed</th><th class="num">Aborted</th>
+        <th class="num">Tokens In</th><th class="num">Tokens Out</th><th class="num">TTFT Ø</th>
+        <th class="num">Prefill tok/s</th><th class="num">Decode tok/s</th><th class="num">Avg duration</th>
+      </tr></thead>
+      <tbody>${rows.join('')}</tbody>
+    </table></div>`;
+  }
+
+  function renderStats(p) {
+    const stats = p.stats || {};
+    const r = stats.requests || {};
+    const g = stats.lastGeneration;
+    const sess = (stats.session && stats.session.totals) || {};
+    const cards = [];
+    const add = (label, value, hint = '') => {
+      cards.push(`<div class="stat"><div class="stat-label">${esc(label)}</div><div class="stat-value">${esc(value)}</div>${hint ? `<div class="stat-hint">${esc(hint)}</div>` : ''}</div>`);
+    };
+    add('Proxy uptime', fmtDuration(p.uptimeMs), p.proxyStartedAt ? `since ${fmtDateTime(p.proxyStartedAt)}` : '');
+    add('Total requests', String(r.total ?? 0), `${r.finished ?? 0} finished`);
+    add('Succeeded', String(r.succeeded ?? 0));
+    add('Failed', String(r.failed ?? 0), r.lastStatusCode != null ? `last status ${r.lastStatusCode}` : '');
+    add('Aborted', String(r.aborted ?? 0));
+    add('Last response time', fmtDuration(r.lastDurationMs));
+    add('Avg response time', fmtDuration(r.avgDurationMs));
+    add('Min / Max', `${fmtDuration(r.minDurationMs)} / ${fmtDuration(r.maxDurationMs)}`);
+    add('Model start', fmtDuration(p.lastSwitchMs));
+    add('Tokens in / out (session)', `${fmtTokens(sess.tokensIn)} / ${fmtTokens(sess.tokensOut)}`);
+    add('TTFT avg (session)', fmtDuration(sess.ttftAvgMs));
+    add('Prefill avg (session)', fmtRate(sess.prefillTokPerSec));
+    add('Decode avg (session)', fmtRate(sess.decodeTokPerSec));
+    if (g) {
+      add('TTFT (last)', fmtDuration(g.ttftMs));
+      add('Decode (last)', g.tokensPerSecond != null ? `${Number(g.tokensPerSecond).toFixed(1)} tok/s` : '–');
+      add('Tokens in/out (last)', `${g.inputTokens ?? '–'} / ${g.outputTokens ?? '–'}`, g.cachedTokens != null ? `${g.cachedTokens} cached` : '');
+    } else {
+      add('Last generation', '–', 'none completed yet');
+    }
+    $('stats-grid').innerHTML = cards.join('');
+
+    const isSession = overallRange === 'session';
+    renderAggregateTable(
+      $('overall-stats'),
+      isSession ? stats.session : stats.overall,
+      isSession ? 'No requests in this session yet.' : 'No requests in the selected period.',
+    );
+
+    const starts = Array.isArray(stats.modelStarts) ? stats.modelStarts : [];
+    if (!starts.length) {
+      $('model-history').innerHTML = '<div class="empty">No model starts yet.</div>';
+    } else {
+      $('model-history').innerHTML = `<div class="table-wrap"><table>
+        <thead><tr><th>Time</th><th>Model</th><th>Result</th><th class="num">Duration</th><th>Error</th></tr></thead>
+        <tbody>${starts.map((m) => {
+          const ok = m.outcome === 'ready';
+          return `<tr>
+            <td>${esc(fmtDateTime(m.startedAt))}</td>
+            <td class="wrap">${esc(m.model || '–')}</td>
+            <td>${badge(ok ? 'Ready' : 'Failed', ok ? 'ok' : 'err')}</td>
+            <td class="num">${esc(fmtDuration(m.durationMs))}</td>
+            <td class="wrap">${esc(m.error || '–')}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>`;
+    }
+  }
+
+  function renderUpstream(u) {
+    const el = $('upstream-stats');
+    if (!u) {
+      el.innerHTML = '<div class="empty">Splash is not ready – no engine statistics available.</div>';
+      return;
+    }
+    const items = [];
+    const add = (label, value) => {
+      if (value !== undefined && value !== null && value !== '') items.push({ label, value: String(value) });
+    };
+    const req = u.requests;
+    if (req && typeof req === 'object') {
+      add('Submitted to Splash', req.submitted);
+      add('Completed by Splash', req.completed);
+      add('Failed in Splash', req.failed);
+      add('Cancelled in Splash', req.cancelled);
+      add('Splash timeouts', req.timed_out);
+    }
+    const m = u.metrics;
+    if (m && typeof m === 'object') {
+      if (m.ttft_ms && typeof m.ttft_ms === 'object') {
+        add('TTFT p50', m.ttft_ms.p50 != null ? `${Number(m.ttft_ms.p50).toFixed(1)} ms` : null);
+        add('TTFT p95', m.ttft_ms.p95 != null ? `${Number(m.ttft_ms.p95).toFixed(1)} ms` : null);
+      }
+      if (m.itl_ms && typeof m.itl_ms === 'object') {
+        add('ITL p50', m.itl_ms.p50 != null ? `${Number(m.itl_ms.p50).toFixed(1)} ms` : null);
+      }
+      add('Decode tok/s', m.decode_tokens_per_second != null ? Number(m.decode_tokens_per_second).toFixed(1) : null);
+      add('Prefill tok/s', m.prefill_tokens_per_second != null ? Number(m.prefill_tokens_per_second).toFixed(1) : null);
+      add('Draft acceptance', fmtPercentRatio(m.draft_acceptance_rate));
+    }
+    const cache = u.cache;
+    if (cache && typeof cache === 'object') {
+      add('Cache hit rate', fmtPercentRatio(cache.token_hit_rate));
+      add('Cache hits', cache.hits);
+    }
+    const mem = u.memory_actual;
+    if (mem && typeof mem === 'object') {
+      add('Memory current', fmtBytes(mem.current_bytes));
+      add('Memory peak', fmtBytes(mem.peak_bytes));
+    }
+    const kvStats = u.kv;
+    if (kvStats && typeof kvStats === 'object') add('KV active', fmtBytes(kvStats.active_bytes));
+    if (u.scheduler && typeof u.scheduler === 'object') {
+      add('Decoding', u.scheduler.decoding);
+      add('Prefilling', u.scheduler.prefilling);
+    }
+    if (!items.length) {
+      el.innerHTML = '<div class="empty">No detailed Splash statistics available.</div>';
+      return;
+    }
+    el.innerHTML = `<div class="stats-grid">${items.map((it) => `<div class="stat"><div class="stat-label">${esc(it.label)}</div><div class="stat-value small">${esc(it.value)}</div></div>`).join('')}</div>`;
+  }
+
+  function renderMemory(p) {
+    const el = $('memory-chart');
+    const mem = p.memory || {};
+    const samples = Array.isArray(mem.samples) ? mem.samples : [];
+    if (!samples.length) {
+      $('memory-summary').textContent = '';
+      el.innerHTML = '<div class="empty">No memory data yet (collected once Splash is ready).</div>';
+      return;
+    }
+    const latest = samples[samples.length - 1];
+    const num = (value) => {
+      if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return null;
+      return Math.max(0, Number(value));
+    };
+    const current = num(latest.currentBytes) ?? 0;
+    const kvActive = num(latest.kvActiveBytes);
+    const kvAllocated = num(latest.kvAllocatedBytes) ?? kvActive ?? 0;
+    const kv = Math.min(current, kvAllocated);
+    const splashOther = Math.max(0, current - kv);
+    const proxy = num(latest.proxyRssBytes) ?? 0;
+    const physical = num(latest.physicalMemoryBytes) ?? 0;
+    const peak = num(latest.peakBytes);
+    const recommended = num(latest.recommendedMaxBytes) ?? 0;
+    const host = latest.host && typeof latest.host === 'object' ? latest.host : null;
+    const hostReady = Boolean(host) && physical > 0 &&
+      [host.freeBytes, host.wiredBytes, host.compressedBytes, host.fileBackedBytes].every((v) => num(v) !== null);
+    const splashActual = num(latest.splashFootprintBytes);
+    let segments;
+    let used;
+    let layout = 'fallback';
+    if (hostReady && splashActual !== null) {
+      layout = 'host';
+      const free = Math.min(physical, (num(host.freeBytes) ?? 0) + (num(host.speculativeBytes) ?? 0));
+      const cache = Math.min(physical - free, num(host.fileBackedBytes) ?? 0);
+      // "Memory Used" from Activity Monitor: physical memory minus free and file cache pages.
+      const memoryUsed = Math.max(0, physical - free - cache);
+      const splash = Math.min(memoryUsed, splashActual);
+      const rest = Math.max(0, memoryUsed - splash);
+      used = splash + rest;
+      segments = [
+        { key: 'rest', label: 'Other apps & system', value: rest, color: 'var(--mem-rest)' },
+        { key: 'splash', label: 'Splash', value: splash, color: 'var(--mem-splash)' },
+        { key: 'free', label: 'Free', value: Math.max(0, physical - memoryUsed), color: 'var(--mem-free)' },
+      ];
+    } else {
+      used = splashOther + kv + proxy;
+      const total = Math.max(physical, used, 1);
+      const free = Math.max(0, total - used);
+      segments = [
+        { key: 'splash', label: 'Splash', value: splashOther, color: 'var(--mem-splash)' },
+        { key: 'kv', label: 'KV cache', value: kv, color: 'var(--mem-rest)' },
+        { key: 'proxy', label: 'Proxy', value: proxy, color: 'var(--mem-rest)' },
+        { key: 'free', label: 'Free', value: free, color: 'var(--mem-free)' },
+      ];
+    }
+    const total = Math.max(physical, used, 1);
+    const pct = (value) => (value / total) * 100;
+    $('memory-summary').textContent = physical > 0
+      ? `${pct(used).toFixed(1)} % used of ${fmtMemoryBytes(physical)}`
+      : `${fmtMemoryBytes(used)} current`;
+    const bar = segments.map((seg) => {
+      const width = pct(seg.value);
+      return `<span class="memory-seg" style="flex-basis:${width.toFixed(3)}%;background:${seg.color}" title="${esc(`${seg.label}: ${fmtMemoryBytes(seg.value)} (${width.toFixed(1)} %)`)}"></span>`;
+    }).join('');
+    const rows = segments.map((seg) => `
+      <div class="memory-row">
+        <i class="memory-dot" style="background:${seg.color}"></i>
+        <span class="memory-label">${esc(seg.label)}</span>
+        <span class="memory-value" title="${esc(`${Math.round(seg.value)} Bytes`)}">${esc(fmtMemoryBytes(seg.value))}</span>
+      </div>`).join('');
+    const meta = [];
+    if (latest.memoryPressure) meta.push(`<span>Memory pressure <strong>${esc(latest.memoryPressure)}</strong></span>`);
+    if (hostReady) meta.push(`<span>File cache <strong>${esc(fmtMemoryBytes(host.fileBackedBytes))}</strong></span>`);
+    if (recommended > 0) meta.push(`<span>Budget <strong>${esc(fmtMemoryBytes(recommended))}</strong></span>`);
+    const totalValue = physical > 0 ? physical : used;
+    el.innerHTML = `<div class="memory-view">
+      <div class="memory-bar" role="img" aria-label="${esc(`Memory usage: ${segments.map((s) => `${s.label} ${fmtMemoryBytes(s.value)}`).join(', ')}`)}">${bar}</div>
+      <div class="memory-legend">${rows}</div>
+      <div class="memory-total"><span class="memory-total-label">Total</span><strong>${esc(fmtMemoryBytes(totalValue))}</strong></div>
+      ${meta.length ? `<div class="memory-meta">${meta.join('')}</div>` : ''}
+    </div>`;
+  }
+
+  const logState = { instanceId: null, lastSeq: 0, lines: [], truncated: false, droppedLines: 0 };
+  let logBusy = false;
+
+  function renderSplashLog(forceBottom = false) {
+    const pre = $('splash-log');
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = logState.lines.length ? logState.lines.map((l) => l.line).join('\n') : '(no output)';
+    $('splash-log-meta').textContent = `${logState.lines.length} lines${logState.truncated ? ` (${logState.droppedLines} older lines dropped)` : ''}`;
+    if (($('log-autoscroll').checked && atBottom) || forceBottom) pre.scrollTop = pre.scrollHeight;
+  }
+
+  async function refreshSplashLog() {
+    if (logBusy) return;
+    logBusy = true;
+    try {
+      let changed = false;
+      for (let page = 0; page < 60; page++) {
+        const res = await fetch(`/v1/proxy/log?after=${logState.lastSeq}&limit=5000`, { cache: 'no-store' });
+        if (!res.ok) break;
+        const data = await res.json();
+        if (data.instanceId !== logState.instanceId) {
+          logState.instanceId = data.instanceId;
+          logState.lines = [];
+          logState.lastSeq = 0;
+          logState.truncated = false;
+          logState.droppedLines = 0;
+          changed = true;
+          continue;
+        }
+        if (Array.isArray(data.lines) && data.lines.length) {
+          logState.lines.push(...data.lines);
+          logState.lastSeq = data.nextAfter;
+          changed = true;
+        }
+        logState.truncated = Boolean(data.truncated);
+        logState.droppedLines = data.droppedLines || 0;
+        if (!data.hasMore) break;
+      }
+      if (changed) renderSplashLog();
+    } catch {
+      /* log fetch is optional */
+    } finally {
+      logBusy = false;
+    }
+  }
+
+  function render(data) {
+    const p = data.proxy || {};
+    const u = data.upstream;
+    const now = Date.now();
+    $('listen').textContent = p.listen || '–';
+    const phase = $('phase');
+    phase.textContent = phaseLabel(p.phase);
+    phase.className = `badge ${phaseClass(p.phase)}`;
+    $('updated').textContent = `Updated ${fmtClock(new Date(now).toISOString())} · Uptime ${fmtDuration(p.uptimeMs)}`;
+    const banner = $('banner');
+    if (p.error) {
+      banner.textContent = p.error;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+    renderModelLoading(p);
+    renderModels(p);
+    renderActive(p, now);
+    renderStats(p);
+    renderUpstream(u);
+    renderMemory(p);
+    document.title = p.model ? `${p.model} · Freeside Status` : 'Freeside – Status';
+  }
+
+  function showFetchError(err) {
+    const banner = $('banner');
+    banner.textContent = `Proxy unreachable: ${err && err.message ? err.message : err}`;
+    banner.classList.remove('hidden');
+    $('updated').textContent = 'Connection lost – retrying …';
+  }
+
+  document.querySelectorAll('#range-tabs button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      overallRange = btn.dataset.range || 'all';
+      document.querySelectorAll('#range-tabs button').forEach((b) => b.classList.toggle('active', b === btn));
+      refresh();
+    });
+  });
+  $('log-jump-end').addEventListener('click', () => {
+    const pre = $('splash-log');
+    pre.scrollTop = pre.scrollHeight;
+  });
+  $('log-autoscroll').addEventListener('change', () => {
+    if ($('log-autoscroll').checked) {
+      const pre = $('splash-log');
+      pre.scrollTop = pre.scrollHeight;
+    }
+  });
+
+  let inFlight = false;
+  async function refresh() {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      const apiRange = overallRange === 'session' ? 'all' : overallRange;
+      const res = await fetch(`/status?format=json&range=${encodeURIComponent(apiRange)}`, {
+        cache: 'no-store',
+        headers: { accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      render(data);
+      void refreshSplashLog();
+    } catch (err) {
+      showFetchError(err);
+    } finally {
+      inFlight = false;
+      setTimeout(refresh, 1000);
+    }
+  }
+
+  refresh();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+/target
+/freeside
+*.swp
+.DS_Store
+

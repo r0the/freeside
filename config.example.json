@@ -1,0 +1,38 @@
+{
+  "listen": { "host": "127.0.0.1", "port": 8000 },
+  "wireguard": {
+    "enabled": false,
+    "bind": "0.0.0.0",
+    "port": 8080,
+    "allowedCidrs": ["10.77.0.0/24"]
+  },
+  "splash": {
+    "command": "splash",
+    "port": 8001,
+    "defaultArgs": [],
+    "startTimeoutMinutes": 30,
+    "shutdownTimeoutSeconds": 30,
+    "drainWaitSeconds": 120,
+    "logFile": "~/Library/Logs/Freeside/freeside.log",
+    "stateFile": "~/.local/state/freeside/state.json"
+  },
+  "maxBodyBytes": "128M",
+  "defaultModel": "Qwen4-35B-A3B",
+  "models": [
+    {
+      "name": "Qwen4-35B-A3B",
+      "id": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL",
+      "args": ["--lora", "~/.local/share/splash-proxy/loras/german"]
+    },
+    {
+      "name": "Qwen3.8-27B",
+      "id": "unsloth/Qwen3.8-27B-GGUF:Q4_K_XL",
+      "args": []
+    },
+    {
+      "name": "Muse-Glimmer-1.5-30B",
+      "id": "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
+      "args": []
+    }
+  ]
+}
