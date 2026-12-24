@@ -1,0 +1,457 @@
+//! Minimal Splash test double used by integration tests.
+//!
+//! Accepts the same base arguments as `splash serve` and implements the small
+//! subset of endpoints the router exercises. Everything is Rust only, so the
+//! test suite has no Node.js dependency.
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use axum::routing::any;
+use bytes::Bytes;
+use serde_json::{Value, json};
+use std::process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+#[derive(Debug)]
+struct Args {
+    model: String,
+    port: u16,
+    aliases: Vec<String>,
+    start_delay_ms: u64,
+    download_delay_ms: u64,
+    warmup_steps: u64,
+    warmup_delay_ms: u64,
+    fail_start: bool,
+    event_log: Option<std::path::PathBuf>,
+}
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == flag)?;
+    args.get(i + 1).cloned()
+}
+
+fn parse_args() -> Args {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(model) = arg_value(&args, "--model") else {
+        eprintln!("fake-splash: --model and --port are required");
+        process::exit(2);
+    };
+    let Some(port) = arg_value(&args, "--port").and_then(|p| p.parse::<u16>().ok()) else {
+        eprintln!("fake-splash: --model and --port are required");
+        process::exit(2);
+    };
+    let mut aliases = Vec::new();
+    for i in 0..args.len() {
+        if args[i] == "--served-model-name"
+            && let Some(a) = args.get(i + 1)
+        {
+            aliases.push(a.clone());
+        }
+    }
+    for alias in &aliases {
+        if alias.is_empty()
+            || alias != alias.trim()
+            || alias
+                .chars()
+                .any(|c| c.is_whitespace() || ":/?#[]@%&".contains(c))
+        {
+            eprintln!(
+                "splash serve: error: argument --served-model-name: model alias must be a non-empty name without whitespace or URL delimiters"
+            );
+            process::exit(2);
+        }
+    }
+    let number = |flag: &str, default: u64| -> u64 {
+        arg_value(&args, flag)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.max(0.0) as u64)
+            .unwrap_or(default)
+    };
+    let event_log = arg_value(&args, "--fake-event-log")
+        .or_else(|| std::env::var("FAKE_SPLASH_EVENT_LOG").ok())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    Args {
+        model,
+        port,
+        aliases,
+        start_delay_ms: number("--fake-start-delay-ms", 50),
+        download_delay_ms: number("--fake-download-delay-ms", 0),
+        warmup_steps: number("--fake-warmup-steps", 0),
+        warmup_delay_ms: number("--fake-warmup-delay-ms", 50),
+        fail_start: args.iter().any(|a| a == "--fake-fail-start"),
+        event_log,
+    }
+}
+
+fn record(event_log: Option<&std::path::Path>, line: &str) {
+    if let Some(path) = event_log {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+struct FakeState {
+    model: String,
+    aliases: Vec<String>,
+    pid: u32,
+    request_no: AtomicU64,
+}
+
+impl FakeState {
+    fn names(&self) -> Vec<String> {
+        let mut names = vec![self.model.clone()];
+        names.extend(self.aliases.iter().cloned());
+        names
+    }
+}
+
+fn json_response(status: StatusCode, value: Value) -> Response<Body> {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, body.len().to_string())
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn number_from_payload(payload: &Value, key: &str, default: f64) -> f64 {
+    payload
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn integer_value(v: f64) -> Value {
+    if v.fract() == 0.0 {
+        json!(v as i64)
+    } else {
+        json!(v)
+    }
+}
+
+fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+async fn handle(State(state): State<Arc<FakeState>>, req: Request<Body>) -> Response<Body> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let headers = req.headers().clone();
+    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+        .await
+        .unwrap_or_default();
+    let pid = state.pid;
+
+    if path == "/ready" {
+        return json_response(
+            StatusCode::OK,
+            json!({"ready": true, "model": state.model, "pid": pid}),
+        );
+    }
+    if path == "/health" {
+        return json_response(StatusCode::OK, json!({"status": "ok"}));
+    }
+    if path == "/status" {
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "model": state.model,
+                "pid": pid,
+                "phase": "ready",
+                "memory_pressure": "normal",
+                "memory_actual": {
+                    "allocated_bytes": 314572800,
+                    "current_bytes": 325058560,
+                    "peak_bytes": 1073741824,
+                },
+                "kv": {
+                    "active_bytes": 1048576,
+                    "allocated_bytes": 2097152,
+                },
+                "memory_plan": {
+                    "device": {
+                        "physical_memory_bytes": 68719476736u64,
+                        "recommended_max_working_set_bytes": 55662788608u64,
+                    },
+                },
+                "memory_governor": {
+                    "host_telemetry": {
+                        "phys_footprint_bytes": 400000000,
+                        "compressed_bytes": 0,
+                        "file_backed_bytes": 0,
+                        "inactive_bytes": 0,
+                        "filecache_min_bytes": 0,
+                    },
+                },
+            }),
+        );
+    }
+    if path == "/v1/models" && method == Method::GET {
+        let data: Vec<Value> = state
+            .names()
+            .into_iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 1,
+                    "owned_by": "fake-splash",
+                    "root": state.model,
+                    "pid": pid,
+                })
+            })
+            .collect();
+        return json_response(StatusCode::OK, json!({"object": "list", "data": data}));
+    }
+
+    if method == Method::POST
+        && matches!(
+            path.as_str(),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/responses"
+        )
+    {
+        let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+        let requested = payload
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| state.model.clone());
+        if !state.names().iter().any(|n| n == &requested) {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({
+                    "error": {
+                        "message": format!("model {requested} not found on this instance"),
+                        "type": "invalid_request_error",
+                        "code": "model_not_found"
+                    }
+                }),
+            );
+        }
+        let input_tokens = number_from_payload(&payload, "fakeInputTokens", 100.0);
+        let output_tokens = number_from_payload(&payload, "fakeOutputTokens", 5.0);
+        let cached_tokens = number_from_payload(&payload, "fakeCachedTokens", 0.0);
+        let ttft_ms = number_from_payload(&payload, "fakeTtftMs", 10.0);
+        let decode_rate = number_from_payload(&payload, "fakeDecodeTokPerSec", 100.0);
+        let request_no = state.request_no.fetch_add(1, Ordering::Relaxed) + 1;
+        let effort = payload
+            .get("fakeEffort")
+            .or_else(|| payload.get("reasoning_effort"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("absent");
+        println!(
+            "Started · request {request_no} · input {} · cached {} · reuse ended: nothing matched · effort {effort} · thinking on",
+            integer_value(input_tokens),
+            integer_value(cached_tokens)
+        );
+        let usage = json!({
+            "prompt_tokens": integer_value(input_tokens),
+            "completion_tokens": integer_value(output_tokens),
+            "total_tokens": integer_value(input_tokens + output_tokens),
+            "prompt_tokens_details": {"cached_tokens": integer_value(cached_tokens)},
+        });
+        println!(
+            "TTFT of request {request_no}: {} ms: own prefill {}, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 1",
+            integer_value(ttft_ms),
+            integer_value((ttft_ms - 1.0).max(0.0))
+        );
+        println!(
+            "Done · request {request_no} · input {} · cached {} · output {} · TTFT {}ms · {} tok/s · 1 tok/cycle",
+            integer_value(input_tokens),
+            integer_value(cached_tokens),
+            integer_value(output_tokens),
+            integer_value(ttft_ms),
+            integer_value(decode_rate)
+        );
+
+        if payload.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+            let frame = |step: u32, with_usage: bool| -> Bytes {
+                let mut obj = json!({
+                    "model": state.model,
+                    "pid": pid,
+                    "step": step,
+                    "choices": [{"index": 0, "delta": {"content": format!("s{step}")}}],
+                });
+                if with_usage {
+                    obj["usage"] = usage.clone();
+                }
+                Bytes::from(format!("data: {obj}\n\n"))
+            };
+            let frames = vec![
+                frame(1, false),
+                frame(2, false),
+                frame(3, true),
+                Bytes::from_static(b"data: [DONE]\n\n"),
+            ];
+            let stream = futures_util::stream::unfold(
+                (frames.into_iter(), 0usize),
+                |(mut iter, idx)| async move {
+                    let frame = iter.next()?;
+                    if idx > 0 {
+                        let delay = if idx == 3 {
+                            Duration::from_millis(5)
+                        } else {
+                            Duration::from_millis(40)
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
+                    let next_idx = idx + 1;
+                    Some((Ok::<Bytes, std::io::Error>(frame), (iter, next_idx)))
+                },
+            );
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from_stream(stream))
+                .unwrap();
+        }
+
+        let delay_ms = number_from_payload(&payload, "fakeDelayMs", 0.0).max(0.0) as u64;
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let received_auth = header_string(&headers, "authorization");
+        let received_api_key = header_string(&headers, "x-api-key");
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "id": "fake-completion",
+                "model": state.model,
+                "pid": pid,
+                "servedModel": requested,
+                "content": format!("hello from {}", state.model),
+                "receivedAuth": received_auth,
+                "receivedApiKey": received_api_key,
+                "usage": usage,
+            }),
+        );
+    }
+
+    json_response(
+        StatusCode::OK,
+        json!({"path": path, "method": method.as_str(), "model": state.model, "pid": pid}),
+    )
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args = parse_args();
+    record(
+        args.event_log.as_deref(),
+        &format!("start {} {}", process::id(), args.model),
+    );
+    println!(
+        "Fake Splash starting for {} on port {} (PID {})",
+        args.model,
+        args.port,
+        process::id()
+    );
+
+    if args.fail_start {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        eprintln!("Fake Splash: intentional startup failure (--fake-fail-start)");
+        process::exit(3);
+    }
+
+    tokio::time::sleep(Duration::from_millis(args.start_delay_ms)).await;
+
+    if args.warmup_steps > 0 {
+        println!("Loading · {}", args.model);
+        for step in 0..=args.warmup_steps {
+            println!("Warming up · {step} of {} steps", args.warmup_steps);
+            if step >= args.warmup_steps {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(args.warmup_delay_ms)).await;
+        }
+    }
+
+    if args.download_delay_ms > 0 {
+        println!(
+            "Fetching 1 file(s), 2.00 GB, from {}@fake; cached files are reused.",
+            args.model
+        );
+        let steps = 4u64;
+        for i in 0..=steps {
+            let fraction = i as f64 / steps as f64;
+            println!(
+                "Downloading {}: {:.2} of 2.00 GB ({:.0}%)",
+                args.model,
+                fraction * 2.0,
+                fraction * 100.0
+            );
+            if i < steps {
+                tokio::time::sleep(Duration::from_millis(
+                    (args.download_delay_ms / steps).max(1),
+                ))
+                .await;
+            }
+        }
+    }
+
+    let listener = match TcpListener::bind(("127.0.0.1", args.port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("fake-splash: could not bind port {}: {e}", args.port);
+            process::exit(1);
+        }
+    };
+    let state = Arc::new(FakeState {
+        model: args.model.clone(),
+        aliases: args.aliases.clone(),
+        pid: process::id(),
+        request_no: AtomicU64::new(0),
+    });
+    let app = Router::new().fallback(any(handle)).with_state(state);
+    println!("Ready");
+    let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+    if let Err(e) = serve.await {
+        eprintln!("fake-splash: server error: {e}");
+        process::exit(1);
+    }
+    println!("Fake Splash received shutdown signal, stopping ...");
+    record(
+        args.event_log.as_deref(),
+        &format!("exit {} {} code=0", process::id(), args.model),
+    );
+}

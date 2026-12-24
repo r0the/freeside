@@ -28,5 +28,5 @@ type safety and ecosystem for HTTP streaming and TLS are preferred.
 - A single binary with no runtime dependencies.
 - `Cargo.lock` is committed; CI checks `fmt`, `clippy -D warnings`, and
   tests.
-- Node.js remains a development tool (test double `fake-splash`), for tests
-  only.
+- The test double `fake-splash` is written in Rust (`src/bin/fake_splash.rs`);
+  there is no Node.js dependency.

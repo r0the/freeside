@@ -16,7 +16,6 @@ documented in [docs/adr/0001-language-rust.md](docs/adr/0001-language-rust.md).
 ## Requirements
 
 - Rust (edition 2024) to build
-- Node.js ≥ 20 only for tests (`test/fake-splash.mjs`)
 - `splash` in `PATH` or configured binary
 - optional: WireGuard interface (e.g. `10.77.0.1/24`)
 
@@ -160,9 +159,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The integration tests start the binary against `test/fake-splash.mjs` and
-cover model resolution, alias rewriting, streaming, model switching, drain,
-failure cases, header sanitization, body limits, and the WireGuard allowlist.
+The integration tests start the binary against the Rust test double
+`src/bin/fake_splash.rs` (no Node.js dependency) and cover model resolution,
+alias rewriting, streaming, model switching, drain, failure cases, header
+sanitization, body limits, and the WireGuard allowlist.
 
 ## HTTPS (later)
 

@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 use std::net::TcpListener as StdTcpListener;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -16,18 +15,6 @@ struct TestServer {
 fn free_port() -> u16 {
     let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
-}
-
-fn fake_splash_path() -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/fake-splash.mjs");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&p).unwrap().permissions();
-        perms.set_mode(0o755);
-        let _ = std::fs::set_permissions(&p, perms);
-    }
-    p.to_string_lossy().into_owned()
 }
 
 struct Options {
@@ -62,7 +49,7 @@ impl TestServer {
         let splash_port = free_port();
         let wg_port = free_port();
         let mut splash = json!({
-            "command": fake_splash_path(),
+            "command": env!("CARGO_BIN_EXE_fake_splash"),
             "port": splash_port,
             "logFile": dir.path().join("freeside.log").to_string_lossy(),
             "stateFile": dir.path().join("state.json").to_string_lossy(),

@@ -239,8 +239,9 @@ keys, sessions, usage events, and audit log.
 - Port of model resolution, aliases, queue, model switching, drain,
   streaming, OpenAI error formats, log/statistics, memory sampling, and
   orphan cleanup.
-- Port of the existing OpenAI tests against `test/fake-splash.mjs` as a
-  parity suite; Anthropic-specific tests are dropped.
+- Port of the existing OpenAI tests against the Rust fake Splash
+  (`src/bin/fake_splash.rs`) as a parity suite; Anthropic-specific tests are
+  dropped.
 - Local listener `127.0.0.1:8000` only; no auth, no WireGuard.
 - **Done when:** The parity suite is green and a real local OpenAI client
   (including streaming) works.
