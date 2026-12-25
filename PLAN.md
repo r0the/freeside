@@ -278,7 +278,18 @@ keys, sessions, usage events, and audit log.
 Prioritized follow-ups from the architecture review. They do not block the
 first version but should be addressed in the order listed.
 
-### 10.1 Statistics redesign (priority 1, open)
+### 10.1 Statistics redesign (priority 1, done – 2026-12-25)
+
+> **Status:** Implemented in `src/stats.rs` (`StatsEngine`): finished requests
+> hand a `StatRecord` to a dedicated engine (short separate lock, no disk I/O
+> on the request path); aggregates are updated incrementally (session totals
+> plus per-model, per-local-day rollups), snapshots derive `session`/`overall`
+> from those rollups (O(days × models)), persistence runs through a bounded
+> background writer, and the 90-day retention is enforced continuously
+> (bucket pruning plus atomic `stats.jsonl` compaction). Public JSON shapes
+> are unchanged; `summarize_records` remains only as a test/verification
+> reference. Covered by unit tests (parity, boundaries, retention, corrupt
+> lines, concurrency, bounded memory) plus a manual soak benchmark.
 
 **Problem today:**
 

@@ -1,7 +1,7 @@
 use super::Manager;
 use super::state::{ActiveRequest, Local, MetricsPatch, Phase, RouterState};
 use crate::splash_output::{self, SplashEvent, SplashLine};
-use crate::stats::{StatRecord, now_iso, summarize_records};
+use crate::stats::{StatRecord, now_iso};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
@@ -173,8 +173,6 @@ impl Manager {
             if let Some(c) = inner.by_model_counts.get_mut(&rec.model) {
                 c.finish(outcome_kind, duration_ms, status_code, &finished_at);
             }
-            inner.session_records.push(stats_record.clone());
-            inner.stats_store.append(&stats_record);
             if rec.generation && outcome_kind == "ok" {
                 let tokens_per_second = decode_tok_per_sec;
                 inner.last_generation = Some(json!({
@@ -194,6 +192,10 @@ impl Manager {
             let model_key = rec.model.clone();
             (rec, stats_record, duration_ms, model_key)
         };
+        // Übergabe an die dedizierte Statistik-Komponente: kurze separate
+        // Lock, keine Dateisystem-I/O auf dem Request-Pfad; die Persistenz
+        // übernimmt der Hintergrund-Writer (volle Queue verwirft mit Warnung).
+        self.stats.record(&stats_record);
         let mut fields = Map::new();
         fields.insert("requestId".into(), json!(id));
         fields.insert("model".into(), json!(model_key));
@@ -300,34 +302,44 @@ impl Manager {
     }
 
     pub async fn stats_snapshot(&self, range: &str) -> Value {
-        let inner = self.inner.lock().await;
-        let mut by_model = Map::new();
-        for (name, counter) in &inner.by_model_counts {
-            by_model.insert(name.clone(), counter.to_json());
-        }
-        let session = summarize_records(&inner.session_records, "session", None);
-        let overall = inner.stats_store.summarize(range);
-        let history: Vec<Value> = inner
-            .model_history
-            .iter()
-            .rev()
-            .map(|h| {
-                json!({
-                    "model": self.cfg.models[h.model_key].name,
-                    "upstreamModel": self.cfg.models[h.model_key].id,
-                    "startedAt": h.started_at,
-                    "readyAt": h.ready_at,
-                    "durationMs": h.duration_ms,
-                    "outcome": h.outcome,
-                    "error": h.error,
+        let (requests, by_model, last_generation, model_starts) = {
+            let inner = self.inner.lock().await;
+            let mut by_model = Map::new();
+            for (name, counter) in &inner.by_model_counts {
+                by_model.insert(name.clone(), counter.to_json());
+            }
+            let history: Vec<Value> = inner
+                .model_history
+                .iter()
+                .rev()
+                .map(|h| {
+                    json!({
+                        "model": self.cfg.models[h.model_key].name,
+                        "upstreamModel": self.cfg.models[h.model_key].id,
+                        "startedAt": h.started_at,
+                        "readyAt": h.ready_at,
+                        "durationMs": h.duration_ms,
+                        "outcome": h.outcome,
+                        "error": h.error,
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            (
+                inner.request_counts.to_json(),
+                Value::Object(by_model),
+                inner.last_generation.clone(),
+                history,
+            )
+        };
+        // Session/Overall werden aus den Inkrement-Rollups der StatsEngine
+        // abgeleitet: O(Tage × Modelle), unabhängig von der Gesamtnutzeranzahl
+        // und ohne Scan aller Records unter der RouterState-Lock.
+        let (session, overall) = self.stats.snapshot(range);
         json!({
-            "requests": inner.request_counts.to_json(),
-            "byModel": Value::Object(by_model),
-            "lastGeneration": inner.last_generation,
-            "modelStarts": history,
+            "requests": requests,
+            "byModel": by_model,
+            "lastGeneration": last_generation,
+            "modelStarts": model_starts,
             "session": session,
             "overall": overall,
         })

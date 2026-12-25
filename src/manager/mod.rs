@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::logger::Logger;
 use crate::shutdown::{ShutdownPhase, shutting_down_error};
-use crate::stats::StatsStore;
+use crate::stats::{StatsEngine, start_persistence};
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::Arc;
@@ -32,6 +32,10 @@ pub struct Manager {
     proxy_started_at: String,
     proxy_started_instant: Instant,
     inner: Mutex<RouterState>,
+    /// Dedizierte Statistik-Komponente (PLAN §10.1): inkrementelle
+    /// Aggregation, begrenzte Persistenz-Queue, kontinuierliche Retention.
+    /// Entkoppelt vom `RouterState`-Lock.
+    stats: Arc<StatsEngine>,
     queue: Mutex<VecDeque<QueueEntry>>,
     wake: Notify,
     lease_notify: Notify,
@@ -52,8 +56,14 @@ impl Manager {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("http client");
-        let stats_store = StatsStore::load(Some(cfg.splash.stats_file.clone()));
-        let state = RouterState::new(cfg.models.len(), stats_store);
+        let stats = Arc::new(StatsEngine::load(
+            Some(cfg.splash.stats_file.clone()),
+            logger.clone(),
+        ));
+        // Hintergrund-Writer für stats.jsonl + periodische Retention-Wartung;
+        // der Request-Pfad macht keine Dateisystem-I/O mehr unter dem Lock.
+        start_persistence(&stats);
+        let state = RouterState::new(cfg.models.len());
         let (shutdown, shutdown_keepalive) = watch::channel(ShutdownPhase::Running);
         crate::body::cleanup_stale_spools();
         let mgr = Arc::new(Self {
@@ -63,6 +73,7 @@ impl Manager {
             proxy_started_at: crate::stats::now_iso(),
             proxy_started_instant: Instant::now(),
             inner: Mutex::new(state),
+            stats,
             queue: Mutex::new(VecDeque::new()),
             wake: Notify::new(),
             lease_notify: Notify::new(),
@@ -179,6 +190,9 @@ impl Manager {
         self.force_shutdown().await;
         // Give request finish/metrics tasks a chance to run before exit.
         tokio::task::yield_now().await;
+        // Statistik-Puffer final (bounded) persistieren, bevor der Splash-
+        // Stopp startet; der Writer-Task läuft danach nicht mehr.
+        self.stats.flush().await;
         let shutdown_timeout = Duration::from_millis(self.cfg.splash.shutdown_timeout_ms);
 
         let handle = self.prep_handle.lock().await.take();
@@ -307,7 +321,8 @@ mod tests {
             client: reqwest::Client::new(),
             proxy_started_at: String::new(),
             proxy_started_instant: Instant::now(),
-            inner: Mutex::new(RouterState::new(1, StatsStore::load(None))),
+            inner: Mutex::new(RouterState::new(1)),
+            stats: Arc::new(StatsEngine::in_memory(Logger::new(None))),
             queue: Mutex::new(VecDeque::new()),
             wake: Notify::new(),
             lease_notify: Notify::new(),
