@@ -999,6 +999,27 @@ impl ResponseObserver {
             let now = Instant::now();
             if self.first_token_at.is_none() {
                 self.first_token_at = Some(now);
+                // Live-TTFT sofort melden, damit die Statusseite den
+                // Prefill als abgeschlossen (decoding) zeigt, statt auf das
+                // Stream-Ende zu warten. `finish()` berechnet denselben Wert
+                // erneut; der Patch ist idempotent. Nur in einer Tokio-
+                // Runtime spawnen (reine Parser-Tests laufen ohne).
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let manager = self.manager.clone();
+                    let request_id = self.request_id;
+                    let ttft_ms = now.duration_since(self.started).as_millis() as f64;
+                    tokio::spawn(async move {
+                        manager
+                            .update_metrics(
+                                request_id,
+                                MetricsPatch {
+                                    ttft_ms: Some(ttft_ms),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    });
+                }
             }
             self.last_token_at = Some(now);
         }

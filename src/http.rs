@@ -574,6 +574,7 @@ async fn handle_inner(
     .await?;
     let requested_model = received_body.scan.model.clone();
     let streaming_body = received_body.scan.stream;
+    let estimated_prompt_tokens = received_body.scan.estimated_prompt_tokens;
 
     let mut response_model_name: Option<String> = None;
     let mut request_rewrite: Option<String> = None;
@@ -657,6 +658,7 @@ async fn handle_inner(
             streaming,
             Some(queue_wait_ms),
             is_generation,
+            estimated_prompt_tokens,
         )
         .await;
 

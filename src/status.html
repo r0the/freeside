@@ -174,6 +174,9 @@
   .progress.indeterminate > span { width: 35%; animation: progress-slide 1.2s ease-in-out infinite; }
   .local-cell { min-width: 160px; }
   .local-progress { margin-top: 5px; height: 7px; }
+  .prefill-cell { min-width: 170px; }
+  .prefill-bar { height: 7px; }
+  .prefill-meta { margin-top: 4px; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
   .local-meta { margin-top: 4px; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
   .local-actions { margin-top: 6px; }
   button.small { padding: 2px 8px; font-size: 12px; }
@@ -500,6 +503,28 @@
     </table></div>`;
   }
 
+  // Prefill-Fortschritt nur für Streaming-Requests: Splash meldet keinen
+  // Prefill-Verlauf, daher Schätzung aus Kontextgröße (gemessen oder
+  // Body-Scan) und historischer Prefill-Rate des Modells (Backend).
+  // Ohne Daten: unbestimmter Balken statt erfundener Prozentzahl.
+  function renderPrefill(r) {
+    if (!r.streaming) return '–';
+    if (r.prefillStage === 'decoding') {
+      const ttft = r.ttftMs != null ? ` · TTFT ${fmtDuration(r.ttftMs)}` : '';
+      return `<div class="progress prefill-bar" role="progressbar" aria-label="Prefill complete" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><span style="width:100%"></span></div><div class="prefill-meta">Decoding${esc(ttft)}</div>`;
+    }
+    const pct = Number.isFinite(Number(r.prefillPercent)) ? Math.min(100, Math.max(0, Number(r.prefillPercent))) : null;
+    const parts = [];
+    if (pct !== null) parts.push(`${Math.round(pct)} %`);
+    if (r.prefillContextTokens != null) {
+      parts.push(`${r.prefillEstimated ? '≈' : ''}${fmtTokens(r.prefillContextTokens)} tok`);
+    }
+    if (r.prefillTokPerSec != null) parts.push(fmtRate(r.prefillTokPerSec));
+    if (pct !== null && r.prefillEtaMs != null && r.prefillEtaMs > 0) parts.push(`ETA ${fmtDuration(r.prefillEtaMs)}`);
+    const detail = parts.length ? parts.join(' · ') : 'Prefilling …';
+    return `<div class="progress prefill-bar ${pct === null ? 'indeterminate' : ''}" role="progressbar" aria-label="Prefill progress" aria-valuemin="0" aria-valuemax="100"${pct === null ? '' : ` aria-valuenow="${Math.round(pct)}"`}><span${pct === null ? '' : ` style="width:${pct}%"`}></span></div><div class="prefill-meta">${esc(detail)}</div>`;
+  }
+
   function renderActive(p, now) {
     const active = Array.isArray(p.active) ? p.active : [];
     const queued = Array.isArray(p.queued) ? p.queued : [];
@@ -508,7 +533,7 @@
       $('active-requests').innerHTML = '<div class="empty">No active queries.</div>';
     } else {
       $('active-requests').innerHTML = `<div class="table-wrap"><table>
-        <thead><tr><th>Request</th><th>Path</th><th class="num">Tokens In</th><th class="num">Cached</th><th>Effort</th><th class="num">Duration</th></tr></thead>
+        <thead><tr><th>Request</th><th>Path</th><th class="num">Tokens In</th><th class="num">Cached</th><th>Prefill</th><th>Effort</th><th class="num">Duration</th></tr></thead>
         <tbody>${active.map((r) => {
           const startedMs = Date.parse(r.startedAt);
           const duration = Number.isFinite(startedMs) ? Math.max(r.durationMs || 0, now - startedMs) : (r.durationMs || 0);
@@ -520,6 +545,7 @@
             <td class="wrap"><code>${esc(r.path || '/')}</code></td>
             <td class="num">${esc(fmtTokens(r.tokensIn))}</td>
             <td class="num">${esc(fmtTokens(r.cachedTokens))}</td>
+            <td class="prefill-cell">${renderPrefill(r)}</td>
             <td>${esc(effort)}</td>
             <td class="num">${esc(fmtDuration(duration))}</td>
           </tr>`;

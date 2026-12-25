@@ -323,6 +323,16 @@ impl Agg {
         self.decode_seconds += other.decode_seconds;
     }
 
+    /// Gewichtete Prefill-Rate (Tokens / Prefill-Sekunden), wie sie
+    /// `to_json` als `prefillTokPerSec` ausgibt; `None` ohne Messdaten.
+    fn prefill_rate(&self) -> Option<f64> {
+        if self.prefill_seconds > 0.0 {
+            Some(((self.prefill_tokens / self.prefill_seconds) * 100.0).round() / 100.0)
+        } else {
+            None
+        }
+    }
+
     fn to_json(&self) -> Value {
         let round2 = |n: f64| (n * 100.0).round() / 100.0;
         json!({
@@ -331,7 +341,7 @@ impl Agg {
             "tokensIn": if self.tokens_in_count > 0 { Some(self.tokens_in) } else { None },
             "tokensOut": if self.tokens_out_count > 0 { Some(self.tokens_out) } else { None },
             "ttftAvgMs": if self.ttft_count > 0 { Some(((self.ttft_sum_ms / self.ttft_count as f64) * 10.0).round() / 10.0) } else { None },
-            "prefillTokPerSec": if self.prefill_seconds > 0.0 { Some(round2(self.prefill_tokens / self.prefill_seconds)) } else { None },
+            "prefillTokPerSec": self.prefill_rate(),
             "decodeTokPerSec": if self.decode_seconds > 0.0 { Some(round2(self.decode_tokens / self.decode_seconds)) } else { None },
         })
     }
@@ -458,6 +468,25 @@ impl StatsEngine {
                 }
             }
         }
+    }
+
+    /// Prefill-Rate eines Modells in Tokens/Sekunde für die Fortschritts-
+    /// Schätzung aktiver Streaming-Requests: zuerst die laufende Session
+    /// (aktuelle Modell-Instanz), sonst die Tages-Rollups. `None`, wenn noch
+    /// keine Prefill-Messung für das Modell vorliegt — dann zeigt die
+    /// Statusseite einen unbestimmten Balken statt einer erfundenen Zahl.
+    pub fn prefill_rate_for_model(&self, model: &str) -> Option<f64> {
+        let agg = lock_stats(&self.agg);
+        if let Some(rate) = agg.session_by_model.get(model).and_then(Agg::prefill_rate) {
+            return Some(rate);
+        }
+        let mut merged = Agg::default();
+        for bucket in agg.daily.values() {
+            if let Some(model_agg) = bucket.by_model.get(model) {
+                merged.merge(model_agg);
+            }
+        }
+        merged.prefill_rate()
     }
 
     /// Öffentliche Zusammenfassung (`session`, `overall`) für eine Range.
@@ -1201,6 +1230,34 @@ mod tests {
         let (session, _) = engine.snapshot("session");
         let total = (TASKS as u64) * PER_TASK;
         assert_eq!(session["totals"]["requests"], total);
+    }
+
+    /// Prefill-Rate pro Modell: Session bevorzugt, Fallback auf Rollups,
+    /// `None` ohne Messdaten (keine erfundene Rate für die Statusseite).
+    #[test]
+    fn prefill_rate_prefers_session_then_daily_rollups() {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut session_rec = record(1, now_ms - 60_000, "Model-A", "ok");
+        session_rec.prefill_tokens = Some(2000.0);
+        session_rec.prefill_tok_per_sec = Some(1000.0);
+        let mut other = record(2, now_ms - 60_000, "Model-B", "ok");
+        other.prefill_tokens = Some(100.0);
+        other.prefill_tok_per_sec = Some(500.0);
+
+        let engine = in_memory_engine();
+        assert_eq!(engine.prefill_rate_for_model("Model-A"), None);
+        engine.record(&session_rec);
+        engine.record(&other);
+        assert_eq!(engine.prefill_rate_for_model("Model-A"), Some(1000.0));
+        assert_eq!(engine.prefill_rate_for_model("Model-B"), Some(500.0));
+        assert_eq!(engine.prefill_rate_for_model("Model-C"), None);
+
+        // Aus einem geladenen Rollup (ohne Session) wird die Rate abgeleitet.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("stats.jsonl");
+        write_lines(&path, &[session_rec]);
+        let loaded = StatsEngine::load(Some(path), crate::logger::Logger::new(None));
+        assert_eq!(loaded.prefill_rate_for_model("Model-A"), Some(1000.0));
     }
 
     /// Speicher bleibt über 400 Tage Historie begrenzt (Acceptance-Kriterium 4).

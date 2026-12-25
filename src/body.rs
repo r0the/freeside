@@ -21,6 +21,11 @@ const SPOOL_PREFIX: &str = "freeside-body-p";
 pub struct RequestScan {
     pub model: Option<String>,
     pub stream: bool,
+    /// Geschätzte Prompt-Tokens (Zeichen / 4) aus den Prompt-Textfeldern des
+    /// Bodys. Nur eine Heuristik für die Prefill-Anzeige aktiver
+    /// Streaming-Requests; der exakte Wert kommt erst mit der `usage` des
+    /// Upstreams. Kein Prompt-Inhalt wird gespeichert.
+    pub estimated_prompt_tokens: Option<u64>,
     model_string_count: usize,
     model_string_raw_len: u64,
 }
@@ -50,10 +55,17 @@ enum TopKey {
 
 struct RequestScanSink {
     top_key: TopKey,
+    /// Letzter gesehener Schlüssel (beliebige Tiefe) für die Prompt-Zählung.
+    last_key: Option<String>,
     model: Option<String>,
     stream: bool,
     model_string_count: usize,
     model_string_raw_len: u64,
+    prompt_chars: u64,
+    /// Container-Tiefen von Arrays unter Prompt-Schlüsseln (`"prompt": [...]`);
+    /// deren String-Elemente zählen ohne eigenen Schlüssel.
+    prompt_arrays: Vec<usize>,
+    container_depth: usize,
     root_object: bool,
 }
 
@@ -61,18 +73,46 @@ impl Default for RequestScanSink {
     fn default() -> Self {
         Self {
             top_key: TopKey::Other,
+            last_key: None,
             model: None,
             stream: false,
             model_string_count: 0,
             model_string_raw_len: 0,
+            prompt_chars: 0,
+            prompt_arrays: Vec::new(),
+            container_depth: 0,
             root_object: false,
         }
     }
 }
 
+/// Schlüssel, deren String-Werte Prompt-Kontext enthalten (Chat-`content`,
+/// Legacy-`prompt`, Responses-`input`/`instructions`, Content-Parts).
+/// Bewusst Allowlist: Parameter, Tool-Definitionen und Metadaten zählen nicht
+/// (die Schätzung ist eine Untergrenze, kein Tokenizer).
+const PROMPT_KEYS: &[&str] = &[
+    "content",
+    "text",
+    "prompt",
+    "input",
+    "input_text",
+    "instructions",
+];
+
 impl RequestScanSink {
     fn take_top_key(&mut self) -> TopKey {
         std::mem::replace(&mut self.top_key, TopKey::Other)
+    }
+
+    fn take_last_key(&mut self) -> Option<String> {
+        self.last_key.take()
+    }
+
+    fn end_container(&mut self) {
+        if self.prompt_arrays.last() == Some(&self.container_depth) {
+            self.prompt_arrays.pop();
+        }
+        self.container_depth = self.container_depth.saturating_sub(1);
     }
 
     fn finish(self, valid: bool) -> RequestScan {
@@ -82,9 +122,17 @@ impl RequestScanSink {
         let model = self.model.filter(|m| !m.trim().is_empty());
         let model_present = model.is_some();
         let stream = if model_present { self.stream } else { false };
+        // ~4 Zeichen pro Token (gängige Heuristik für englische/Deutsche
+        // Prosa); aufrunden, damit kurze Prompts nicht auf 0 fallen.
+        let estimated_prompt_tokens = if self.prompt_chars > 0 {
+            Some(self.prompt_chars.div_ceil(4))
+        } else {
+            None
+        };
         RequestScan {
             model,
             stream,
+            estimated_prompt_tokens,
             model_string_count: self.model_string_count,
             model_string_raw_len: self.model_string_raw_len,
         }
@@ -93,6 +141,8 @@ impl RequestScanSink {
 
 impl JsonTokenSink for RequestScanSink {
     fn on_object_start(&mut self, depth: usize) {
+        self.container_depth += 1;
+        self.last_key = None;
         if depth == 0 {
             self.root_object = true;
         } else if depth == 1 {
@@ -104,7 +154,20 @@ impl JsonTokenSink for RequestScanSink {
         }
     }
 
+    fn on_object_end(&mut self) {
+        self.end_container();
+    }
+
     fn on_array_start(&mut self, depth: usize) {
+        let under_prompt = self
+            .last_key
+            .as_deref()
+            .is_some_and(|k| PROMPT_KEYS.contains(&k));
+        self.container_depth += 1;
+        if under_prompt {
+            self.prompt_arrays.push(self.container_depth);
+        }
+        self.last_key = None;
         if depth == 0 {
             self.root_object = false;
         } else if depth == 1 {
@@ -116,7 +179,12 @@ impl JsonTokenSink for RequestScanSink {
         }
     }
 
+    fn on_array_end(&mut self) {
+        self.end_container();
+    }
+
     fn on_key(&mut self, depth: usize, key: &str, overflow: bool) {
+        self.last_key = (!overflow).then(|| key.to_string());
         if depth == 1 {
             self.top_key = if overflow {
                 TopKey::Other
@@ -131,6 +199,20 @@ impl JsonTokenSink for RequestScanSink {
     }
 
     fn on_string(&mut self, depth: usize, value: &str, overflow: bool, raw_len: u64) {
+        // Prompt-Schätzung: dekodierte Zeichen zählen; bei überlanger
+        // (gekappter) Erfassung fällt man auf die Rohlänge zurück
+        // (Anführungszeichen abziehen; Escapes überschätzen nur leicht).
+        let under_prompt_key = self
+            .take_last_key()
+            .is_some_and(|key| PROMPT_KEYS.contains(&key.as_str()));
+        if under_prompt_key || self.prompt_arrays.contains(&depth) {
+            let chars = if overflow {
+                raw_len.saturating_sub(2)
+            } else {
+                value.chars().count() as u64
+            };
+            self.prompt_chars = self.prompt_chars.saturating_add(chars);
+        }
         if depth != 1 {
             return;
         }
@@ -150,6 +232,7 @@ impl JsonTokenSink for RequestScanSink {
     }
 
     fn on_number(&mut self, depth: usize, _raw: &str, _overflow: bool) {
+        self.last_key = None;
         if depth == 1 {
             match self.take_top_key() {
                 TopKey::Model => self.model = None,
@@ -160,6 +243,7 @@ impl JsonTokenSink for RequestScanSink {
     }
 
     fn on_bool(&mut self, depth: usize, value: bool) {
+        self.last_key = None;
         if depth == 1 {
             match self.take_top_key() {
                 TopKey::Stream => self.stream = value,
@@ -170,6 +254,7 @@ impl JsonTokenSink for RequestScanSink {
     }
 
     fn on_null(&mut self, depth: usize) {
+        self.last_key = None;
         if depth == 1 {
             match self.take_top_key() {
                 TopKey::Model => self.model = None,
@@ -564,6 +649,57 @@ mod tests {
         replaced.finish(&mut out);
         let quoted = serde_json::to_string("upstream").unwrap().len();
         assert_eq!(scan.rewritten_len(input.len(), quoted), Some(out.len()));
+    }
+
+    #[test]
+    fn prompt_token_estimate_counts_chat_and_legacy_shapes() {
+        // Chat: 8 + 16 = 24 Zeichen -> 6 Tokens; role/model zählen nicht.
+        let scan = scan_request_json(
+            br#"{"model":"m","messages":[{"role":"system","content":"12345678"},{"role":"user","content":"1234567890123456"}]}"#,
+        );
+        assert_eq!(scan.estimated_prompt_tokens, Some(6));
+        // Content-Parts: text zählt, image_url (nicht in der Allowlist) nicht.
+        let scan = scan_request_json(
+            br#"{"messages":[{"role":"user","content":[{"type":"text","text":"12345678"},{"type":"image_url","image_url":{"url":"12345678901234567890"}}]}]}"#,
+        );
+        assert_eq!(scan.estimated_prompt_tokens, Some(2));
+        // Legacy completions: prompt als String und als Array.
+        assert_eq!(
+            scan_request_json(br#"{"prompt":"12345678"}"#).estimated_prompt_tokens,
+            Some(2)
+        );
+        assert_eq!(
+            scan_request_json(br#"{"prompt":["12345678","12345678"]}"#).estimated_prompt_tokens,
+            Some(4)
+        );
+        // Responses: instructions + input-String.
+        assert_eq!(
+            scan_request_json(br#"{"instructions":"12345678","input":"12345678"}"#)
+                .estimated_prompt_tokens,
+            Some(4)
+        );
+        // Kein Prompt-Feld / leeres Prompt -> None.
+        assert_eq!(
+            scan_request_json(br#"{"model":"m","stream":true}"#).estimated_prompt_tokens,
+            None
+        );
+        assert_eq!(
+            scan_request_json(br#"{"prompt":""}"#).estimated_prompt_tokens,
+            None
+        );
+        // Ungültiges JSON fällt zurück wie der Rest des Scans.
+        assert_eq!(
+            scan_request_json(br#"{"prompt":"12345678""#).estimated_prompt_tokens,
+            None
+        );
+    }
+
+    #[test]
+    fn prompt_token_estimate_uses_raw_length_for_overlong_strings() {
+        let pad = "x".repeat(4096 + 100);
+        let input = format!(r#"{{"prompt":"{pad}"}}"#);
+        let scan = scan_chunked(input.as_bytes(), 1024);
+        assert!(scan.estimated_prompt_tokens.is_some_and(|t| t > 1000));
     }
 
     #[test]

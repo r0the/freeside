@@ -331,6 +331,10 @@ pub(super) struct ActiveRequest {
     pub(super) generation: bool,
     pub(super) started_at: String,
     pub(super) started_ms: Instant,
+    /// Heuristische Kontextgröße (Body-Scan, Zeichen/4) — nur für die
+    /// Prefill-Schätzung aktiver Streaming-Requests; `tokens_in` ersetzt sie,
+    /// sobald die `usage` des Upstreams eingetroffen ist.
+    pub(super) estimated_prompt_tokens: Option<u64>,
     pub(super) tokens_in: Option<f64>,
     pub(super) tokens_out: Option<f64>,
     pub(super) cached_tokens: Option<f64>,
