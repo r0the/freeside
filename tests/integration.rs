@@ -44,13 +44,16 @@ impl Default for Options {
     }
 }
 
-static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static START_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
 impl TestServer {
     async fn start(opts: Options) -> Self {
         // Serialize port allocation and startup so parallel tests cannot pick
         // the same ephemeral ports between picking and binding them.
-        let _start_guard = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _start_guard = START_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let dir = tempfile::tempdir().unwrap();
         let listen_port = free_port();
         let splash_port = free_port();
@@ -123,7 +126,6 @@ impl TestServer {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        drop(_start_guard);
         srv
     }
 
