@@ -61,7 +61,7 @@ impl Manager {
 
     pub async fn start_download(self: &Arc<Self>, model_key: usize) -> Result<Value, ApiError> {
         let mut handle_slot = self.prep_handle.lock().await;
-        let (prep_mode, rx, availability) = {
+        let (rx, availability) = {
             let mut guard = self.inner.lock().await;
             let inner = &mut *guard;
             if inner.lifecycle.is_shutting_down() {
@@ -84,7 +84,6 @@ impl Manager {
             let Some(slot) = inner.models.get(model_key) else {
                 return Err(ApiError::new(500, "internal_error", "unknown model"));
             };
-            let check_first = matches!(slot.local, Local::Unknown { .. });
             if matches!(slot.local, Local::Available) {
                 return Err(ApiError::new(
                     409,
@@ -95,17 +94,10 @@ impl Manager {
                     ),
                 ));
             }
-            let prep_mode = if check_first {
-                PrepMode::CheckThenDownload
-            } else {
-                PrepMode::Download
-            };
+            // Manual preparation goes straight to downloading; the offline
+            // availability check only runs at startup (CheckOnly).
             let (tx, rx) = oneshot::channel();
-            let (stage, progress) = if check_first {
-                (PrepStage::Checking, None)
-            } else {
-                (PrepStage::Downloading, Some(DownloadProgress::initial()))
-            };
+            let (stage, progress) = (PrepStage::Downloading, Some(DownloadProgress::initial()));
             inner.prep = Some(PrepJob {
                 model: model_key,
                 stage,
@@ -122,7 +114,7 @@ impl Manager {
                 inner.serving = super::state::Serving::Idle;
             }
             let availability = inner.model_availability_json(model_key);
-            (prep_mode, rx, availability)
+            (rx, availability)
         };
         self.logger.event(
             "info",
@@ -138,7 +130,7 @@ impl Manager {
         );
         let mgr = self.clone();
         let handle = tokio::spawn(async move {
-            run_prep_process(mgr, model_key, rx, prep_mode).await;
+            run_prep_process(mgr, model_key, rx, PrepMode::Download).await;
         });
         *handle_slot = Some(handle);
         drop(handle_slot);
@@ -157,7 +149,7 @@ impl Manager {
             if inner.prep.is_some() {
                 return false;
             }
-            if inner.lifecycle.is_shutting_down() || !inner.serving.is_idle() {
+            if inner.lifecycle.is_shutting_down() {
                 return false;
             }
             let Some(slot) = inner.models.get_mut(model_key) else {
@@ -208,7 +200,7 @@ impl Manager {
                 }
                 {
                     let inner = self.inner.lock().await;
-                    if inner.lifecycle.is_shutting_down() || !inner.serving.is_idle() {
+                    if inner.lifecycle.is_shutting_down() {
                         return;
                     }
                     if inner.availability_state(model_key) != "unknown" {
@@ -361,27 +353,6 @@ impl Manager {
             return false;
         }
         job.stage = PrepStage::Finalizing;
-        if let Some(slot) = models.get_mut(model_key) {
-            slot.updated_at = now_iso();
-        }
-        true
-    }
-
-    pub(super) async fn begin_download_after_check(&self, model_key: usize) -> bool {
-        let mut guard = self.inner.lock().await;
-        if guard.lifecycle.is_shutting_down() {
-            return false;
-        }
-        let RouterState { prep, models, .. } = &mut *guard;
-        let Some(job) = prep.as_mut() else {
-            return false;
-        };
-        if job.model != model_key || job.stage != PrepStage::Checking {
-            return false;
-        }
-        job.stage = PrepStage::Downloading;
-        job.progress = Some(DownloadProgress::initial());
-        job.loading_started = false;
         if let Some(slot) = models.get_mut(model_key) {
             slot.updated_at = now_iso();
         }

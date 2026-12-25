@@ -1296,70 +1296,6 @@ async fn unrecognized_splash_output_logs_diagnostic_without_breaking_state() {
 }
 
 #[tokio::test]
-async fn checking_an_available_model_does_not_download_it() {
-    let cache = tempfile::tempdir().unwrap();
-    // Model-A is already present in the simulated local cache.
-    let marker = cache.path().join("owner_Model_A.ready");
-    std::fs::write(&marker, b"ready\n").unwrap();
-    let opts = Options {
-        default_args: vec![
-            "--fake-cache-dir".into(),
-            cache.path().to_string_lossy().into_owned(),
-            "--fake-download-delay-ms".into(),
-            "10000".into(),
-        ],
-        ..Options::default()
-    };
-    let server = TestServer::start(opts).await;
-    let started = Instant::now();
-    let res = server
-        .client()
-        .post(format!("{}/v1/proxy/download", server.base))
-        .header("x-freeside-action", "download")
-        .json(&json!({"model": "Model-A"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 202);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        let status: Value = server
-            .client()
-            .get(format!("{}/status?format=json", server.base))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let model = status["proxy"]["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["name"] == "Model-A")
-            .unwrap();
-        if model["availability"]["state"] == "available" {
-            break;
-        }
-        if Instant::now() > deadline {
-            panic!("local model was not recognized without downloading: {model}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(started.elapsed() < Duration::from_secs(4));
-    let status: Value = server
-        .client()
-        .get(format!("{}/status?format=json", server.base))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(status["proxy"]["downloads"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn startup_checks_all_models_without_downloading() {
     let cache = tempfile::tempdir().unwrap();
     std::fs::write(cache.path().join("owner_Model_A.ready"), b"ready\n").unwrap();
@@ -1397,6 +1333,99 @@ async fn startup_checks_all_models_without_downloading() {
         }
         if Instant::now() > deadline {
             panic!("startup check did not finish: {models:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn startup_checks_complete_despite_serving_request() {
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(cache.path().join("owner_Model_A.ready"), b"ready\n").unwrap();
+    let opts = Options {
+        default_args: vec![
+            "--fake-cache-dir".into(),
+            cache.path().to_string_lossy().into_owned(),
+            "--fake-download-delay-ms".into(),
+            "10000".into(),
+            // Keep the serving instance non-idle while the startup checks run.
+            "--fake-start-delay-ms".into(),
+            "1000".into(),
+        ],
+        ..Options::default()
+    };
+    let server = TestServer::start(opts).await;
+    // Start Model-A before the startup check loop gets going.
+    let res = server.switch("Model-A").await;
+    assert_eq!(res.status(), 200);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Value = server
+            .client()
+            .get(format!("{}/status?format=json", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let models = status["proxy"]["models"].as_array().unwrap();
+        let state = |name: &str| {
+            models.iter().find(|m| m["name"] == name).unwrap()["availability"]["state"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        if state("Model-A") == "available" && state("Model-B") == "missing" {
+            assert!(status["proxy"]["downloads"].as_array().unwrap().is_empty());
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("startup check did not finish despite serving: {models:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn startup_check_failure_sets_error_state() {
+    // Splash exits with a non-missing error during the offline check.
+    let srv = TestServer::start(Options {
+        models: json!([
+            {"name": "Bad", "id": "owner/Bad", "args": ["--fake-fail-start"]}
+        ]),
+        default_model: Some("Bad".into()),
+        ..Default::default()
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let status: Value = srv
+            .client()
+            .get(format!("{}/status?format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let model = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "Bad")
+            .unwrap();
+        if model["availability"]["state"] == "failed" {
+            assert!(
+                model["availability"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("intentional startup failure")
+            );
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("startup check did not report failure: {model:?}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

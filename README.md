@@ -158,9 +158,9 @@ configured) `Authorization: Bearer <splash.apiKey>`. Client `Authorization`,
   checks all configured models for local availability without downloading; if
   a model is not present locally, the request fails immediately with `409`
   instead of waiting for a download. The status page shows local availability,
-  download progress, finalization, and errors, and can start an
-  availability check or a separate Splash preparation process without a
-  timeout. A running check or download can be cancelled until finalization
+  download progress, finalization, and errors, and can start a separate
+  Splash preparation process (download) without a timeout. A running check or
+  download can be cancelled until finalization
   begins; the process is stopped and partial cache data is kept for the next
   attempt. Before the prepared model starts loading, its process is paused
   while the serving instance is drained and stopped, so two models do not load

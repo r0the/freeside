@@ -109,10 +109,6 @@ impl Serving {
         matches!(self, Serving::Ready { .. })
     }
 
-    pub(super) fn is_idle(&self) -> bool {
-        matches!(self, Serving::Idle)
-    }
-
     pub(super) fn instance(&self) -> Option<u64> {
         match self {
             Serving::Starting { instance, .. }
@@ -249,11 +245,9 @@ impl ModelSlot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PrepMode {
-    /// Check local cache only; never download.
+    /// Check local cache only; never download (startup check).
     CheckOnly,
-    /// Check local cache first; download only if the model is missing.
-    CheckThenDownload,
-    /// The model is already known to be missing; download directly.
+    /// Download directly (manual preparation).
     Download,
 }
 
@@ -705,7 +699,7 @@ mod tests {
         });
         let missing = state.mark_start_failed(0, "exit", 5, "2026-01-01T00:00:00.000Z", false);
         assert!(missing);
-        assert!(state.serving.is_idle());
+        assert!(matches!(state.serving, Serving::Idle));
         assert_eq!(state.local(0), Some(&Local::Missing));
         assert_eq!(state.serving.error(), None);
         assert_eq!(state.model_history.back().unwrap().outcome, "not_available");
@@ -723,7 +717,7 @@ mod tests {
             true,
         );
         assert!(missing);
-        assert!(state.serving.is_idle());
+        assert!(matches!(state.serving, Serving::Idle));
         assert_eq!(state.local(0), Some(&Local::Missing));
     }
 

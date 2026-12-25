@@ -467,7 +467,7 @@
       } else if (state === 'finalizing') {
         html += '<div class="local-actions"><button class="small" disabled>Finalizing …</button></div>';
       } else if (state === 'unknown' || state === 'missing' || state === 'failed') {
-        const label = state === 'failed' ? 'Retry' : (state === 'missing' ? 'Download' : 'Check & prepare');
+        const label = state === 'failed' ? 'Retry' : 'Download';
         html += `<div class="local-actions"><button class="small" data-download-model="${esc(m.name || m.id)}"${anyDownloading ? ' disabled title="Another download is running"' : ''}>${label}</button></div>`;
       }
     }

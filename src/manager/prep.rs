@@ -152,14 +152,24 @@ pub(super) async fn run_prep_process(
     mut cancel_rx: oneshot::Receiver<()>,
     mode: PrepMode,
 ) {
-    let check_first = mode != PrepMode::Download;
+    let check_first = matches!(mode, PrepMode::CheckOnly);
     let model = &mgr.cfg.models[model_key];
     let mut shutdown_rx = mgr.subscribe_shutdown();
     let Some(prep_port) = free_local_port() else {
+        let error = "could not allocate an internal port";
+        mgr.logger.error(
+            "model.local.check_failed",
+            &format!("Local check for {} failed: {error}", model.name),
+            Logger::with_fields(vec![
+                ("model", json!(model.name)),
+                ("upstreamModel", json!(model.id)),
+                ("error", json!(error)),
+            ]),
+        );
         mgr.finish_prep_job(
             model_key,
             Some(Local::Failed {
-                error: "could not allocate an internal port".into(),
+                error: error.into(),
             }),
         )
         .await;
@@ -186,6 +196,15 @@ pub(super) async fn run_prep_process(
                 Err(e) => {
                     drop(inner);
                     let msg = format!("Local availability check could not be started: {e}");
+                    mgr.logger.error(
+                        "model.local.check_failed",
+                        &format!("Local check for {} failed: {msg}", model.name),
+                        Logger::with_fields(vec![
+                            ("model", json!(model.name)),
+                            ("upstreamModel", json!(model.id)),
+                            ("error", json!(msg)),
+                        ]),
+                    );
                     mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
                         .await;
                     return;
@@ -355,48 +374,30 @@ pub(super) async fn run_prep_process(
             mgr.logger.error(
                 "model.local.check_failed",
                 &format!("Local check for {} failed: {detail}", model.name),
-                Logger::with_fields(vec![("model", json!(model.name))]),
+                Logger::with_fields(vec![
+                    ("model", json!(model.name)),
+                    ("upstreamModel", json!(model.id)),
+                    ("error", json!(detail)),
+                ]),
             );
-            // A failed check is not proof that the model is missing or
-            // unusable; leave requests able to try the model and report the
-            // real start error.
-            mgr.finish_prep_job(
-                model_key,
-                Some(Local::Unknown {
-                    last_error: Some(detail),
-                }),
-            )
-            .await;
+            // A failed check is an explicit error state, not "unknown":
+            // requests are rejected with the recorded cause until the
+            // preparation is retried on the status page.
+            mgr.finish_prep_job(model_key, Some(Local::Failed { error: detail }))
+                .await;
             return;
         }
         mgr.logger.event(
             "info",
             "model.local.missing",
             &format!(
-                "Model {} is not available locally (not downloaded){}",
-                model.name,
-                if mode == PrepMode::CheckOnly {
-                    ""
-                } else {
-                    "; starting download"
-                }
+                "Model {} is not available locally (not downloaded)",
+                model.name
             ),
             Logger::with_fields(vec![("model", json!(model.name))]),
         );
-        if mode == PrepMode::CheckOnly {
-            mgr.finish_prep_job(model_key, Some(Local::Missing)).await;
-            return;
-        }
-        let transitioned_to_download = mgr.begin_download_after_check(model_key).await;
-        if !transitioned_to_download {
-            let local = if mgr.is_shutting_down().await {
-                None
-            } else {
-                Some(Local::Unknown { last_error: None })
-            };
-            mgr.finish_prep_job(model_key, local).await;
-            return;
-        }
+        mgr.finish_prep_job(model_key, Some(Local::Missing)).await;
+        return;
     }
 
     if cancel_rx.try_recv().is_ok() || mgr.shutdown_phase().is_shutting_down() {
