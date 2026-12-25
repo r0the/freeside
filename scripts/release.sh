@@ -47,7 +47,12 @@ trap 'rm -f "$notes"' EXIT HUP INT TERM
 awk -v heading="## [$version]" '
     index($0, heading) == 1 { found = 1; next }
     found && /^## / { exit }
-    found { print }
+    found && /^\[[^]]+\]: / { exit }
+    found {
+        if (!started && $0 ~ /^[[:space:]]*$/) next
+        started = 1
+        print
+    }
 ' CHANGELOG.md >"$notes"
 grep -q '[^[:space:]]' "$notes" ||
     fail "no changelog entry for $tag in CHANGELOG.md"
