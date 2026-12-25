@@ -3,6 +3,7 @@ use super::prep::run_prep_process;
 use super::state::{DownloadProgress, Local, PrepJob, PrepMode, PrepStage, RouterState};
 use crate::error::ApiError;
 use crate::logger::Logger;
+use crate::shutdown::wait_for_shutdown;
 use crate::stats::now_iso;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -192,9 +193,16 @@ impl Manager {
     }
 
     pub(super) async fn startup_check_loop(self: Arc<Self>) {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut shutdown_rx = self.subscribe_shutdown();
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = wait_for_shutdown(&mut shutdown_rx) => return,
+        }
         for model_key in 0..self.cfg.models.len() {
             loop {
+                if self.shutdown_phase().is_shutting_down() {
+                    return;
+                }
                 {
                     let inner = self.inner.lock().await;
                     if inner.lifecycle.is_shutting_down() || !inner.serving.is_idle() {
@@ -207,10 +215,16 @@ impl Manager {
                 if self.start_check_only(model_key).await {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                }
             }
             loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                }
                 let checking = {
                     let inner = self.inner.lock().await;
                     inner.availability_state(model_key) == "checking"
@@ -331,6 +345,9 @@ impl Manager {
 
     pub(super) async fn begin_finalizing(&self, model_key: usize) -> bool {
         let mut guard = self.inner.lock().await;
+        if guard.lifecycle.is_shutting_down() {
+            return false;
+        }
         let RouterState { prep, models, .. } = &mut *guard;
         let Some(job) = prep.as_mut() else {
             return false;
@@ -349,6 +366,9 @@ impl Manager {
 
     pub(super) async fn begin_download_after_check(&self, model_key: usize) -> bool {
         let mut guard = self.inner.lock().await;
+        if guard.lifecycle.is_shutting_down() {
+            return false;
+        }
         let RouterState { prep, models, .. } = &mut *guard;
         let Some(job) = prep.as_mut() else {
             return false;
@@ -445,7 +465,11 @@ impl Manager {
             let drain = Duration::from_millis(self.cfg.splash.drain_wait_ms);
             if !drain.is_zero() {
                 let deadline = Instant::now() + drain;
+                let mut shutdown_rx = self.subscribe_shutdown();
                 loop {
+                    if self.shutdown_phase().is_shutting_down() {
+                        break;
+                    }
                     if self.active_count.load(Ordering::Acquire) == 0 {
                         break;
                     }
@@ -457,6 +481,7 @@ impl Manager {
                     tokio::select! {
                         _ = self.lease_notify.notified() => {}
                         _ = tokio::time::sleep(wait) => {}
+                        _ = wait_for_shutdown(&mut shutdown_rx) => break,
                     }
                 }
             }

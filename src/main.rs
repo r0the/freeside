@@ -1,9 +1,13 @@
+mod body;
 mod config;
 mod error;
 mod http;
+mod json_stream;
 mod logger;
 mod manager;
+mod shutdown;
 mod stats;
+mod transform;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -14,6 +18,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -143,13 +148,95 @@ async fn serve(config_path: PathBuf) -> Result<()> {
 
     wait_for_shutdown().await;
     logger.info("proxy.stop", "Shutdown-Signal empfangen");
+    let shutdown_started = Instant::now();
+    let total_budget = Duration::from_millis(
+        cfg.shutdown
+            .grace_ms
+            .saturating_add(cfg.splash.shutdown_timeout_ms),
+    ) + Duration::from_secs(5);
+
+    // Immediately stop accepting work and reject queued requests, then ask
+    // the listeners to drain in-flight requests within the grace period.
+    manager.begin_shutdown().await;
     let _ = tx.send(true);
-    let local_result = local_task.await;
-    if let Some(task) = wg_task {
-        let _ = task.await;
+
+    let grace = Duration::from_millis(cfg.shutdown.grace_ms);
+    let local_abort = local_task.abort_handle();
+    let wg_abort = wg_task.as_ref().map(|task| task.abort_handle());
+    let mut join_fut = Box::pin(async move {
+        let local_result = local_task.await;
+        let wg_result = match wg_task {
+            Some(task) => Some(task.await),
+            None => None,
+        };
+        (local_result, wg_result)
+    });
+
+    let mut listener_timeout = false;
+    let joined = match tokio::time::timeout(grace, &mut join_fut).await {
+        Ok(result) => Some(result),
+        Err(_) => {
+            logger.warn(
+                "proxy.shutdown.forced",
+                &format!(
+                    "Grace period of {} ms expired; cancelling remaining requests and streams",
+                    cfg.shutdown.grace_ms
+                ),
+                serde_json::Map::new(),
+            );
+            manager.force_shutdown().await;
+            match tokio::time::timeout(Duration::from_secs(2), &mut join_fut).await {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    local_abort.abort();
+                    if let Some(abort) = wg_abort {
+                        abort.abort();
+                    }
+                    listener_timeout = true;
+                    logger.error(
+                        "proxy.shutdown.listeners_timeout",
+                        "Listener tasks did not stop after forced shutdown; aborted",
+                        serde_json::Map::new(),
+                    );
+                    None
+                }
+            }
+        }
+    };
+
+    let remaining = total_budget.saturating_sub(shutdown_started.elapsed());
+    let cleanup = if remaining.is_zero() {
+        Err(())
+    } else {
+        tokio::time::timeout(remaining, manager.finish_shutdown())
+            .await
+            .map_err(|_| ())
+    };
+    let mut cleanup_timed_out = false;
+    if cleanup.is_err() {
+        cleanup_timed_out = true;
+        manager.emergency_cleanup();
+        logger.error(
+            "proxy.shutdown.timeout",
+            "Overall shutdown deadline expired; performed emergency cleanup",
+            serde_json::Map::new(),
+        );
     }
-    manager.shutdown().await;
-    local_result.context("Lokaler Listener-Task fehlgeschlagen")??;
+
+    if let Some((local_result, wg_result)) = joined {
+        let local = local_result.context("Lokaler Listener-Task fehlgeschlagen")?;
+        let _ = wg_result;
+        local?;
+    }
+    if cleanup_timed_out {
+        bail!(
+            "shutdown exceeded its overall deadline of {} ms",
+            total_budget.as_millis()
+        );
+    }
+    if listener_timeout {
+        bail!("listener tasks did not stop within the shutdown deadline");
+    }
     Ok(())
 }
 

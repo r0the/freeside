@@ -2,10 +2,12 @@ use super::Manager;
 use super::state::{Local, PrepMode, line_indicates_missing_model};
 use super::supervisor::terminate_process_group;
 use crate::logger::Logger;
+use crate::shutdown::wait_for_shutdown;
 use serde_json::{Map, json};
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -122,6 +124,7 @@ pub(super) async fn run_prep_process(
 ) {
     let check_first = mode != PrepMode::Download;
     let model = &mgr.cfg.models[model_key];
+    let mut shutdown_rx = mgr.subscribe_shutdown();
     let Some(prep_port) = free_local_port() else {
         mgr.finish_prep_job(
             model_key,
@@ -133,15 +136,31 @@ pub(super) async fn run_prep_process(
         return;
     };
     if check_first {
-        let mut child = match spawn_prep_process(&mgr, model_key, prep_port, true) {
-            Ok(child) => child,
-            Err(e) => {
-                let msg = format!("Local availability check could not be started: {e}");
-                mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
-                    .await;
+        if cancel_rx.try_recv().is_ok() || mgr.shutdown_phase().is_shutting_down() {
+            mgr.finish_prep_job(model_key, None).await;
+            return;
+        }
+        let mut child = {
+            let inner = mgr.inner.lock().await;
+            if inner.lifecycle.is_shutting_down() || mgr.shutdown_phase().is_shutting_down() {
+                drop(inner);
+                mgr.finish_prep_job(model_key, None).await;
                 return;
             }
+            match spawn_prep_process(&mgr, model_key, prep_port, true) {
+                Ok(child) => child,
+                Err(e) => {
+                    drop(inner);
+                    let msg = format!("Local availability check could not be started: {e}");
+                    mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
+                        .await;
+                    return;
+                }
+            }
         };
+        if let Some(pid) = child.id() {
+            mgr.prep_pid.store(pid as i32, Ordering::Release);
+        }
         mgr.logger.event(
             "info",
             "model.local.check",
@@ -153,6 +172,10 @@ pub(super) async fn run_prep_process(
         let mut found = false;
         let mut cancelled = false;
         loop {
+            if mgr.shutdown_phase().is_shutting_down() || cancel_rx.try_recv().is_ok() {
+                cancelled = true;
+                break;
+            }
             let loading = {
                 let inner = mgr.inner.lock().await;
                 inner.prep_loading_started(model_key)
@@ -167,14 +190,25 @@ pub(super) async fn run_prep_process(
                 Err(_) => break,
             }
             let check_ready_url = format!("http://127.0.0.1:{prep_port}/ready");
-            if let Ok(r) = mgr
-                .client
-                .get(&check_ready_url)
-                .timeout(Duration::from_millis(100))
-                .send()
-                .await
-                && r.status().is_success()
-            {
+            let ready_ok = tokio::select! {
+                res = mgr
+                    .client
+                    .get(&check_ready_url)
+                    .timeout(Duration::from_millis(100))
+                    .send() => matches!(res, Ok(r) if r.status().is_success()),
+                _ = &mut cancel_rx => {
+                    cancelled = true;
+                    false
+                }
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    cancelled = true;
+                    false
+                }
+            };
+            if cancelled {
+                break;
+            }
+            if ready_ok {
                 found = true;
                 break;
             }
@@ -183,12 +217,19 @@ pub(super) async fn run_prep_process(
                     cancelled = true;
                     break;
                 }
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    cancelled = true;
+                    break;
+                }
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
         terminate_process_group(&mut child).await;
+        mgr.prep_pid.store(0, Ordering::Release);
         if found
-            && (cancel_rx.try_recv().is_ok() || !mgr.mark_available_after_check(model_key).await)
+            && (cancel_rx.try_recv().is_ok()
+                || mgr.shutdown_phase().is_shutting_down()
+                || !mgr.mark_available_after_check(model_key).await)
         {
             found = false;
             cancelled = true;
@@ -275,17 +316,38 @@ pub(super) async fn run_prep_process(
         }
     }
 
-    let mut child = match spawn_prep_process(&mgr, model_key, prep_port, false) {
-        Ok(child) => child,
-        Err(e) => {
-            let msg = format!("Download process could not be started: {e}");
-            mgr.logger.error("model.download.failed", &msg, Map::new());
-            mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
-                .await;
+    if cancel_rx.try_recv().is_ok() || mgr.shutdown_phase().is_shutting_down() {
+        let local = if mgr.is_shutting_down().await {
+            None
+        } else {
+            Some(Local::Unknown { last_error: None })
+        };
+        mgr.finish_prep_job(model_key, local).await;
+        return;
+    }
+    let mut child = {
+        let inner = mgr.inner.lock().await;
+        if inner.lifecycle.is_shutting_down() || mgr.shutdown_phase().is_shutting_down() {
+            drop(inner);
+            mgr.finish_prep_job(model_key, None).await;
             return;
+        }
+        match spawn_prep_process(&mgr, model_key, prep_port, false) {
+            Ok(child) => child,
+            Err(e) => {
+                drop(inner);
+                let msg = format!("Download process could not be started: {e}");
+                mgr.logger.error("model.download.failed", &msg, Map::new());
+                mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
+                    .await;
+                return;
+            }
         }
     };
     let prep_pid = child.id();
+    if let Some(pid) = prep_pid {
+        mgr.prep_pid.store(pid as i32, Ordering::Release);
+    }
     mgr.logger.event(
         "info",
         "model.download.process",
@@ -308,6 +370,10 @@ pub(super) async fn run_prep_process(
     let mut exit_message: Option<String> = None;
 
     loop {
+        if mgr.shutdown_phase().is_shutting_down() || cancel_rx.try_recv().is_ok() {
+            cancelled = true;
+            break;
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !success && !cancelled {
@@ -336,12 +402,29 @@ pub(super) async fn run_prep_process(
                         libc::kill(-(pid as i32), libc::SIGSTOP);
                     }
                 }
-                let op_guard = mgr.operation_lock.clone().lock_owned().await;
-                if cancel_rx.try_recv().is_ok() || !mgr.begin_finalizing(model_key).await {
+                let op_guard = tokio::select! {
+                    guard = mgr.operation_lock.clone().lock_owned() => guard,
+                    _ = &mut cancel_rx => {
+                        cancelled = true;
+                        break;
+                    }
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        cancelled = true;
+                        break;
+                    }
+                };
+                if cancel_rx.try_recv().is_ok()
+                    || mgr.shutdown_phase().is_shutting_down()
+                    || !mgr.begin_finalizing(model_key).await
+                {
                     cancelled = true;
                     break;
                 }
                 mgr.stop_serving_for_download().await;
+                if cancel_rx.try_recv().is_ok() || mgr.shutdown_phase().is_shutting_down() {
+                    cancelled = true;
+                    break;
+                }
                 guard = Some(op_guard);
                 if let Some(pid) = prep_pid {
                     unsafe {
@@ -354,23 +437,51 @@ pub(super) async fn run_prep_process(
                         cancelled = true;
                         break;
                     }
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        cancelled = true;
+                        break;
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(75)) => {}
                 }
                 continue;
             }
         }
 
-        if let Ok(r) = mgr
-            .client
-            .get(&ready_url)
-            .timeout(Duration::from_millis(400))
-            .send()
-            .await
-            && r.status().is_success()
-        {
+        let ready_ok = tokio::select! {
+            res = mgr
+                .client
+                .get(&ready_url)
+                .timeout(Duration::from_millis(400))
+                .send() => matches!(res, Ok(r) if r.status().is_success()),
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                false
+            }
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                cancelled = true;
+                false
+            }
+        };
+        if cancelled {
+            break;
+        }
+        if ready_ok {
             if guard.is_none() {
-                let op_guard = mgr.operation_lock.clone().lock_owned().await;
-                if cancel_rx.try_recv().is_ok() || !mgr.begin_finalizing(model_key).await {
+                let op_guard = tokio::select! {
+                    guard = mgr.operation_lock.clone().lock_owned() => guard,
+                    _ = &mut cancel_rx => {
+                        cancelled = true;
+                        break;
+                    }
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        cancelled = true;
+                        break;
+                    }
+                };
+                if cancel_rx.try_recv().is_ok()
+                    || mgr.shutdown_phase().is_shutting_down()
+                    || !mgr.begin_finalizing(model_key).await
+                {
                     cancelled = true;
                     break;
                 }
@@ -386,12 +497,17 @@ pub(super) async fn run_prep_process(
                 cancelled = true;
                 break;
             }
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                cancelled = true;
+                break;
+            }
             _ = tokio::time::sleep(Duration::from_millis(150)) => {}
         }
     }
 
     if success || cancelled || exit_message.is_some() {
         terminate_process_group(&mut child).await;
+        mgr.prep_pid.store(0, Ordering::Release);
     }
     drop(guard);
 

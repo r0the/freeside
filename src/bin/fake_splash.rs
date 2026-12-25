@@ -23,6 +23,7 @@ struct Args {
     port: u16,
     aliases: Vec<String>,
     start_delay_ms: u64,
+    slow_start_ms: u64,
     download_delay_ms: u64,
     warmup_steps: u64,
     warmup_delay_ms: u64,
@@ -84,6 +85,7 @@ fn parse_args() -> Args {
         port,
         aliases,
         start_delay_ms: number("--fake-start-delay-ms", 50),
+        slow_start_ms: number("--fake-slow-start-ms", 0),
         download_delay_ms: number("--fake-download-delay-ms", 0),
         warmup_steps: number("--fake-warmup-steps", 0),
         warmup_delay_ms: number("--fake-warmup-delay-ms", 50),
@@ -299,6 +301,7 @@ async fn handle(State(state): State<Arc<FakeState>>, req: Request<Body>) -> Resp
         );
 
         if payload.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+            let stall_ms = number_from_payload(&payload, "fakeStreamStallMs", 0.0).max(0.0) as u64;
             let frame = |step: u32, with_usage: bool| -> Bytes {
                 let mut obj = json!({
                     "model": state.model,
@@ -319,10 +322,12 @@ async fn handle(State(state): State<Arc<FakeState>>, req: Request<Body>) -> Resp
             ];
             let stream = futures_util::stream::unfold(
                 (frames.into_iter(), 0usize),
-                |(mut iter, idx)| async move {
+                move |(mut iter, idx)| async move {
                     let frame = iter.next()?;
                     if idx > 0 {
-                        let delay = if idx == 3 {
+                        let delay = if stall_ms > 0 && idx == 1 {
+                            Duration::from_millis(stall_ms)
+                        } else if idx == 3 {
                             Duration::from_millis(5)
                         } else {
                             Duration::from_millis(40)
@@ -348,19 +353,24 @@ async fn handle(State(state): State<Arc<FakeState>>, req: Request<Body>) -> Resp
         }
         let received_auth = header_string(&headers, "authorization");
         let received_api_key = header_string(&headers, "x-api-key");
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "id": "fake-completion",
-                "model": state.model,
-                "pid": pid,
-                "servedModel": requested,
-                "content": format!("hello from {}", state.model),
-                "receivedAuth": received_auth,
-                "receivedApiKey": received_api_key,
-                "usage": usage,
-            }),
-        );
+        let mut response = json!({
+            "id": "fake-completion",
+            "model": state.model,
+            "pid": pid,
+            "servedModel": requested,
+            "content": format!("hello from {}", state.model),
+            "receivedAuth": received_auth,
+            "receivedApiKey": received_api_key,
+            "usage": usage,
+        });
+        if let Some(echo) = payload.get("fakeEcho") {
+            response["echo"] = echo.clone();
+        }
+        if let Some(pad_bytes) = payload.get("fakeResponsePadBytes").and_then(|v| v.as_u64()) {
+            let n = (pad_bytes as usize).min(16 * 1024 * 1024);
+            response["pad"] = json!("x".repeat(n));
+        }
+        return json_response(StatusCode::OK, response);
     }
 
     json_response(
@@ -421,6 +431,9 @@ async fn main() {
     }
 
     tokio::time::sleep(Duration::from_millis(args.start_delay_ms)).await;
+    if !args.offline && args.slow_start_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(args.slow_start_ms)).await;
+    }
 
     if args.warmup_steps > 0 {
         status_line(&format!("Loading · {}", args.model));

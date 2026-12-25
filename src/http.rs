@@ -1,6 +1,9 @@
+use crate::body::{ReceivedRequest, read_request_body};
 use crate::config::is_valid_splash_alias_name;
 use crate::error::ApiError;
 use crate::manager::{Lease, Manager, MetricsPatch, QueueKind};
+use crate::shutdown::{ShutdownPhase, shutting_down_error, wait_for_forced};
+use crate::transform::{JsonModelRewriter, ResponseObserver, SseLineRewriter};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Query, State};
@@ -14,12 +17,14 @@ use bytes::Bytes;
 use futures_util::Stream;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
+use tokio::sync::watch;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOP_BY_HOP: &[&str] = &[
@@ -115,8 +120,15 @@ fn has_action_header(headers: &HeaderMap, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn read_control_payload(body: Body, limit: usize) -> Result<Value, ApiError> {
-    let body_bytes = read_body(body, limit).await?;
+async fn read_control_payload(
+    body: Body,
+    limit: usize,
+    shutdown: watch::Receiver<ShutdownPhase>,
+) -> Result<Value, ApiError> {
+    let body_bytes = read_request_body(body, limit, false, shutdown)
+        .await?
+        .into_bytes()
+        .await?;
     if body_bytes.is_empty() {
         Ok(json!({}))
     } else {
@@ -398,7 +410,7 @@ async fn handle_inner(
             ));
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit).await?;
+        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
         let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
@@ -423,7 +435,7 @@ async fn handle_inner(
             ));
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit).await?;
+        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
         let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
@@ -448,7 +460,7 @@ async fn handle_inner(
             ));
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit).await?;
+        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
         let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
@@ -488,25 +500,32 @@ async fn handle_inner(
     }
 
     let received = Instant::now();
-    let body_bytes = read_body(body, cfg.max_body_bytes).await?;
-    let mut body_bytes = body_bytes.to_vec();
-    let mut requested_model: Option<String> = None;
-    let mut parsed_body: Option<Value> = None;
+    if manager.shutdown_phase().is_shutting_down() {
+        return Err(shutting_down_error());
+    }
     let content_type = header_str(&headers, "content-type")
         .unwrap_or("")
         .to_lowercase();
-    if !body_bytes.is_empty()
-        && content_type.contains("json")
-        && let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes)
-        && let Some(obj) = parsed.as_object()
-        && let Some(m) = obj.get("model").and_then(|v| v.as_str())
-        && !m.trim().is_empty()
+    if let Some(declared) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && declared > cfg.max_body_bytes as u64
     {
-        requested_model = Some(m.to_string());
-        parsed_body = Some(parsed);
+        return Err(ApiError::body_too_large(cfg.max_body_bytes));
     }
+    let received_body = read_request_body(
+        body,
+        cfg.max_body_bytes,
+        content_type.contains("json"),
+        manager.subscribe_shutdown(),
+    )
+    .await?;
+    let requested_model = received_body.scan.model.clone();
+    let streaming_body = received_body.scan.stream;
 
     let mut response_model_name: Option<String> = None;
+    let mut request_rewrite: Option<String> = None;
     let model_key;
     if let Some(requested) = &requested_model {
         let Some(key) = cfg.resolve(requested) else {
@@ -532,14 +551,8 @@ async fn handle_inner(
         };
         model_key = key;
         response_model_name = Some(requested.clone());
-        if !is_valid_splash_alias_name(requested)
-            && let Some(mut parsed) = parsed_body.clone()
-            && let Some(obj) = parsed.as_object_mut()
-        {
-            obj.insert("model".into(), Value::String(cfg.models[key].id.clone()));
-            if let Ok(bytes) = serde_json::to_vec(&parsed) {
-                body_bytes = bytes;
-            }
+        if !is_valid_splash_alias_name(requested) {
+            request_rewrite = Some(cfg.models[key].id.clone());
         }
     } else {
         let current = {
@@ -558,12 +571,7 @@ async fn handle_inner(
         return Err(err);
     }
 
-    let streaming = parsed_body
-        .as_ref()
-        .and_then(|v| v.get("stream"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || content_type.contains("text/event-stream");
+    let streaming = streaming_body || content_type.contains("text/event-stream");
 
     let grant = manager.acquire(model_key, QueueKind::Request).await?;
     let lease = grant
@@ -607,7 +615,8 @@ async fn handle_inner(
         &method,
         &uri,
         &headers,
-        body_bytes,
+        received_body,
+        request_rewrite,
         model_key,
         response_model_name,
         request_id,
@@ -623,7 +632,8 @@ async fn forward(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
-    body: Vec<u8>,
+    body: ReceivedRequest,
+    request_rewrite: Option<String>,
     model_key: usize,
     response_model_name: Option<String>,
     request_id: u64,
@@ -632,6 +642,7 @@ async fn forward(
 ) -> Result<Response<Body>, ApiError> {
     let cfg = manager.cfg.clone();
     let upstream_model_id = cfg.models[model_key].id.clone();
+    let (forward_body, body_len) = body.into_forward_body(request_rewrite.as_deref()).await?;
     let pq = uri.path_and_query().map(|v| v.as_str()).unwrap_or("/");
     let url = format!("http://127.0.0.1:{}{pq}", cfg.splash.port);
     let mut req_builder = manager
@@ -641,7 +652,7 @@ async fn forward(
                 .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid method"))?,
             url,
         )
-        .body(body);
+        .body(forward_body);
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_lowercase();
         if HOP_BY_HOP.contains(&lower.as_str())
@@ -656,24 +667,40 @@ async fn forward(
             req_builder = req_builder.header(name.as_str(), v);
         }
     }
+    if let Ok(v) = HeaderValue::from_str(&body_len.to_string()) {
+        req_builder = req_builder.header(CONTENT_LENGTH, v);
+    }
     if let Some(key) = &cfg.splash.api_key {
         req_builder = req_builder.bearer_auth(key);
     }
 
     let upstream_started = Instant::now();
-    let response = match req_builder.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let message = format!("Splash is not reachable: {e}");
+    let response = tokio::select! {
+        res = req_builder.send() => match res {
+            Ok(r) => r,
+            Err(e) => {
+                let message = format!("Splash is not reachable: {e}");
+                guard
+                    .finish(
+                        Some(503),
+                        "error",
+                        Some("upstream_unavailable".into()),
+                        Some(message.clone()),
+                    )
+                    .await;
+                return Err(ApiError::new(503, "upstream_unavailable", message));
+            }
+        },
+        _ = manager.wait_forced() => {
             guard
                 .finish(
                     Some(503),
                     "error",
-                    Some("upstream_unavailable".into()),
-                    Some(message.clone()),
+                    Some("shutting_down".into()),
+                    Some("freeside is shutting down".into()),
                 )
                 .await;
-            return Err(ApiError::new(503, "upstream_unavailable", message));
+            return Err(shutting_down_error());
         }
     };
 
@@ -691,57 +718,44 @@ async fn forward(
         .map(|n| n != upstream_model_id)
         .unwrap_or(false);
 
-    let resp_headers = response.headers().clone();
-    if renaming && content_type.contains("json") && !is_sse {
-        let bytes = response.bytes().await;
-        let bytes = match bytes {
-            Ok(b) => b,
-            Err(e) => {
-                guard
-                    .finish(Some(status_code), "aborted", None, Some(e.to_string()))
-                    .await;
-                return Err(ApiError::new(502, "upstream_error", e.to_string()));
+    let rewrite = if renaming {
+        response_model_name.as_ref().and_then(|to| {
+            if is_sse {
+                Some(ResponseRewrite::Sse(SseLineRewriter::new(
+                    &upstream_model_id,
+                    to,
+                )))
+            } else if content_type.contains("json") {
+                Some(ResponseRewrite::Json(JsonModelRewriter::replace_if_equals(
+                    &upstream_model_id,
+                    to,
+                )))
+            } else {
+                None
             }
-        };
-        let mut observer =
-            ResponseObserver::new(manager.clone(), request_id, upstream_started, false);
-        observer.on_chunk(&bytes);
-        let mut out = bytes.to_vec();
-        if let Some(to) = &response_model_name {
-            let text = String::from_utf8_lossy(&bytes);
-            let replaced = rewrite_model_names(&text, &upstream_model_id, to);
-            out = replaced.into_bytes();
-        }
-        let patch = observer.finish();
-        manager.update_metrics(request_id, patch).await;
-        guard.set_status(status_code, status.is_success());
-        guard.complete(MetricsPatch::default());
-        let out_len = out.len();
-        let mut res = Response::builder()
-            .status(StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY))
-            .body(Body::from(out))
-            .unwrap();
-        copy_response_headers(&resp_headers, res.headers_mut(), Some(out_len));
-        return Ok(res);
-    }
-
-    guard.set_status(status_code, status.is_success());
-    let observer = ResponseObserver::new(manager.clone(), request_id, upstream_started, is_sse);
-    let inner = response.bytes_stream();
-    let rename = if renaming && is_sse {
-        response_model_name
-            .clone()
-            .map(|to| (upstream_model_id.clone(), to))
+        })
     } else {
         None
     };
+
+    let resp_headers = response.headers().clone();
+    guard.set_status(status_code, status.is_success());
+    let observer = ResponseObserver::new(manager.clone(), request_id, upstream_started, is_sse);
+    let inner = response.bytes_stream();
+    let shutdown = manager.subscribe_shutdown();
+    let mut forced_rx = shutdown.clone();
+    let forced_wait: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+        wait_for_forced(&mut forced_rx).await;
+    });
     let stream = ObservedStream {
         inner: Box::pin(inner),
         guard: Some(guard),
-        observer,
-        rename,
-        pending: Vec::new(),
-        _lease: Some(lease),
+        observer: Some(observer),
+        rewrite,
+        lease: Some(lease),
+        shutdown,
+        forced_wait: Some(forced_wait),
+        ended: false,
     };
     let mut res = Response::builder()
         .status(StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY))
@@ -775,13 +789,6 @@ fn copy_response_headers(
     }
 }
 
-async fn read_body(body: Body, limit: usize) -> Result<Vec<u8>, ApiError> {
-    match axum::body::to_bytes(body, limit).await {
-        Ok(b) => Ok(b.to_vec()),
-        Err(_) => Err(ApiError::body_too_large(limit)),
-    }
-}
-
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
@@ -812,296 +819,6 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-fn rewrite_model_names(text: &str, from: &str, to: &str) -> String {
-    let from_json = serde_json::to_string(from).unwrap_or_default();
-    let from_inner = &from_json[1..from_json.len().saturating_sub(1)];
-    let to_json = serde_json::to_string(to).unwrap_or_default();
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' && text[i..].starts_with("\"model\"") {
-            let mut j = i + "\"model\"".len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b':' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'"' {
-                    let start_val = j + 1;
-                    let mut k = start_val;
-                    let mut escaped = false;
-                    while k < bytes.len() {
-                        let c = bytes[k];
-                        if escaped {
-                            escaped = false;
-                        } else if c == b'\\' {
-                            escaped = true;
-                        } else if c == b'"' {
-                            break;
-                        }
-                        k += 1;
-                    }
-                    if k < bytes.len() && &text[start_val..k] == from_inner {
-                        out.push_str(&text[i..i + 7]);
-                        out.push(':');
-                        out.push_str(&to_json);
-                        i = k + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-struct ResponseObserver {
-    manager: Arc<Manager>,
-    request_id: u64,
-    started: Instant,
-    is_sse: bool,
-    buffer: Vec<u8>,
-    json_chunks: Vec<u8>,
-    json_size: usize,
-    first_token_at: Option<Instant>,
-    last_token_at: Option<Instant>,
-    patch: MetricsPatch,
-}
-
-impl ResponseObserver {
-    fn new(manager: Arc<Manager>, request_id: u64, started: Instant, is_sse: bool) -> Self {
-        Self {
-            manager,
-            request_id,
-            started,
-            is_sse,
-            buffer: Vec::new(),
-            json_chunks: Vec::new(),
-            json_size: 0,
-            first_token_at: None,
-            last_token_at: None,
-            patch: MetricsPatch::default(),
-        }
-    }
-
-    fn on_chunk(&mut self, chunk: &[u8]) {
-        if self.is_sse {
-            self.buffer.extend_from_slice(chunk);
-            while let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.buffer.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&line);
-                let line = line.trim_end_matches(['\r', '\n']);
-                self.process_sse_line(line);
-            }
-        } else if self.json_size <= 16 * 1024 * 1024 {
-            self.json_chunks.extend_from_slice(chunk);
-            self.json_size += chunk.len();
-        }
-    }
-
-    fn process_sse_line(&mut self, line: &str) {
-        let Some(rest) = line.strip_prefix("data:") else {
-            return;
-        };
-        let data = rest.trim();
-        if data.is_empty() || data == "[DONE]" {
-            return;
-        }
-        if let Ok(obj) = serde_json::from_str::<Value>(data) {
-            self.handle_object(&obj);
-        }
-    }
-
-    fn handle_object(&mut self, obj: &Value) {
-        if let Some(patch) = extract_usage_patch(obj) {
-            merge_patch(&mut self.patch, patch);
-        }
-        if is_content_delta(obj) {
-            let now = Instant::now();
-            if self.first_token_at.is_none() {
-                self.first_token_at = Some(now);
-            }
-            self.last_token_at = Some(now);
-        }
-    }
-
-    fn finish(mut self) -> MetricsPatch {
-        if self.is_sse {
-            if !self.buffer.is_empty() {
-                let line = String::from_utf8_lossy(&self.buffer).into_owned();
-                self.process_sse_line(&line);
-            }
-            if let Some(first) = self.first_token_at {
-                self.patch.ttft_ms = Some(first.duration_since(self.started).as_millis() as f64);
-                if let Some(last) = self.last_token_at {
-                    self.patch.decode_ms = Some(last.duration_since(first).as_millis() as f64);
-                }
-            }
-        } else if self.json_size > 0
-            && self.json_size <= 16 * 1024 * 1024
-            && let Ok(obj) = serde_json::from_slice::<Value>(&self.json_chunks)
-            && let Some(patch) = extract_usage_patch(&obj)
-        {
-            merge_patch(&mut self.patch, patch);
-        }
-        let _ = &self.manager;
-        let _ = self.request_id;
-        std::mem::take(&mut self.patch)
-    }
-}
-
-fn merge_patch(dst: &mut MetricsPatch, src: MetricsPatch) {
-    if src.tokens_in.is_some() {
-        dst.tokens_in = src.tokens_in;
-    }
-    if src.tokens_out.is_some() {
-        dst.tokens_out = src.tokens_out;
-    }
-    if src.cached_tokens.is_some() {
-        dst.cached_tokens = src.cached_tokens;
-    }
-    if src.ttft_ms.is_some() {
-        dst.ttft_ms = src.ttft_ms;
-    }
-    if src.prefill_ms.is_some() {
-        dst.prefill_ms = src.prefill_ms;
-    }
-    if src.decode_ms.is_some() {
-        dst.decode_ms = src.decode_ms;
-    }
-    if src.decode_tok_per_sec.is_some() {
-        dst.decode_tok_per_sec = src.decode_tok_per_sec;
-    }
-}
-
-fn finite(v: Option<&Value>) -> Option<f64> {
-    v.and_then(|x| x.as_f64()).filter(|f| f.is_finite())
-}
-
-fn extract_usage_patch(obj: &Value) -> Option<MetricsPatch> {
-    if !obj.is_object() {
-        return None;
-    }
-    let u = obj
-        .get("usage")
-        .filter(|v| v.is_object())
-        .or_else(|| {
-            obj.get("message")
-                .and_then(|m| m.get("usage"))
-                .filter(|v| v.is_object())
-        })
-        .or_else(|| {
-            obj.get("response")
-                .and_then(|m| m.get("usage"))
-                .filter(|v| v.is_object())
-        });
-    let u = u?;
-    let tokens_in = finite(u.get("prompt_tokens").or_else(|| u.get("input_tokens")));
-    let tokens_out = finite(
-        u.get("completion_tokens")
-            .or_else(|| u.get("output_tokens")),
-    );
-    let cached = finite(
-        u.pointer("/prompt_tokens_details/cached_tokens")
-            .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
-            .or_else(|| u.get("cache_read_input_tokens"))
-            .or_else(|| u.get("cached_tokens")),
-    );
-    if tokens_in.is_none() && tokens_out.is_none() && cached.is_none() {
-        return None;
-    }
-    Some(MetricsPatch {
-        tokens_in,
-        tokens_out,
-        cached_tokens: cached,
-        ..Default::default()
-    })
-}
-
-fn is_content_delta(obj: &Value) -> bool {
-    if let Some(choice) = obj
-        .get("choices")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-    {
-        if let Some(delta) = choice.get("delta") {
-            if delta
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            if delta
-                .get("reasoning_content")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            if delta
-                .get("reasoning")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            if delta
-                .get("tool_calls")
-                .and_then(|v| v.as_array())
-                .map(|a| !a.is_empty())
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            if delta
-                .get("function_call")
-                .map(|v| v.is_object())
-                .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-        if choice
-            .get("text")
-            .and_then(|v| v.as_str())
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    if obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .map(|t| t.ends_with(".delta"))
-        .unwrap_or(false)
-    {
-        if obj
-            .get("delta")
-            .and_then(|d| d.as_str())
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        if obj.get("delta").map(|d| d.is_object()).unwrap_or(false) {
-            return true;
-        }
-    }
-    false
 }
 
 struct FinishGuard {
@@ -1159,6 +876,26 @@ impl FinishGuard {
         });
     }
 
+    fn abort_shutdown(self, patch: MetricsPatch) {
+        self.finished.store(true, Ordering::SeqCst);
+        let mgr = self.manager.clone();
+        let id = self.request_id;
+        let status = self.status_code;
+        tokio::spawn(async move {
+            if !patch.is_empty() {
+                mgr.update_metrics(id, patch).await;
+            }
+            mgr.finish_request(
+                id,
+                status,
+                "aborted",
+                Some("shutting_down".into()),
+                Some("freeside is shutting down".into()),
+            )
+            .await;
+        });
+    }
+
     async fn finish(
         self,
         status_code: Option<u16>,
@@ -1201,7 +938,7 @@ impl Drop for FinishGuard {
 }
 
 impl MetricsPatch {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.tokens_in.is_none()
             && self.tokens_out.is_none()
             && self.cached_tokens.is_none()
@@ -1212,35 +949,89 @@ impl MetricsPatch {
     }
 }
 
+enum ResponseRewrite {
+    Sse(SseLineRewriter),
+    Json(JsonModelRewriter),
+}
+
+impl ResponseRewrite {
+    fn feed(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
+        match self {
+            ResponseRewrite::Sse(rw) => rw.feed(chunk, out),
+            ResponseRewrite::Json(rw) => rw.feed(chunk, out),
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        match self {
+            ResponseRewrite::Sse(rw) => rw.finish(out),
+            ResponseRewrite::Json(rw) => rw.finish(out),
+        }
+    }
+}
+
 struct ObservedStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     guard: Option<FinishGuard>,
-    observer: ResponseObserver,
-    rename: Option<(String, String)>,
-    pending: Vec<u8>,
-    _lease: Option<Lease>,
+    observer: Option<ResponseObserver>,
+    rewrite: Option<ResponseRewrite>,
+    lease: Option<Lease>,
+    shutdown: watch::Receiver<ShutdownPhase>,
+    forced_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    ended: bool,
+}
+
+impl ObservedStream {
+    fn terminate_forced(&mut self) -> Poll<Option<Result<Bytes, reqwest::Error>>> {
+        self.ended = true;
+        let patch = self
+            .observer
+            .take()
+            .map(|observer| observer.finish())
+            .unwrap_or_default();
+        if let Some(guard) = self.guard.take() {
+            guard.abort_shutdown(patch);
+        }
+        self.lease.take();
+        self.rewrite = None;
+        self.forced_wait = None;
+        Poll::Ready(None)
+    }
 }
 
 impl Stream for ObservedStream {
     type Item = Result<Bytes, reqwest::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.ended {
+            return Poll::Ready(None);
+        }
+        if this.shutdown.borrow().is_forced() {
+            return this.terminate_forced();
+        }
+        if let Some(fut) = this.forced_wait.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    this.forced_wait = None;
+                    return this.terminate_forced();
+                }
+                Poll::Pending => {}
+            }
+        }
         loop {
-            match self.inner.as_mut().poll_next(cx) {
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            match this.inner.as_mut().poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(chunk))) => {
-                    self.observer.on_chunk(&chunk);
-                    if let Some((from, to)) = &self.rename {
-                        let from = from.clone();
-                        let to = to.clone();
-                        let mut out: Vec<u8> = Vec::new();
-                        self.pending.extend_from_slice(&chunk);
-                        while let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
-                            let line: Vec<u8> = self.pending.drain(..=pos).collect();
-                            let text = String::from_utf8_lossy(&line);
-                            let rewritten = rewrite_model_names(&text, &from, &to);
-                            out.extend_from_slice(rewritten.as_bytes());
-                        }
+                    if let Some(observer) = this.observer.as_mut() {
+                        observer.on_chunk(&chunk);
+                    }
+                    if let Some(rewrite) = this.rewrite.as_mut() {
+                        let mut out = Vec::new();
+                        rewrite.feed(&chunk, &mut out);
                         if out.is_empty() {
                             continue;
                         }
@@ -1249,28 +1040,32 @@ impl Stream for ObservedStream {
                     return Poll::Ready(Some(Ok(chunk)));
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    if let Some(guard) = self.guard.take() {
+                    this.ended = true;
+                    this.lease.take();
+                    if let Some(guard) = this.guard.take() {
                         drop(guard);
                     }
+                    this.rewrite = None;
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Ready(None) => {
-                    if let Some((from, to)) = self.rename.take()
-                        && !self.pending.is_empty()
-                    {
-                        let text = String::from_utf8_lossy(&self.pending);
-                        let rewritten = rewrite_model_names(&text, &from, &to);
-                        let guard = self.guard.take();
-                        let patch = replace_observer(&mut self.observer);
-                        if let Some(g) = guard {
-                            g.complete(patch);
-                        }
-                        return Poll::Ready(Some(Ok(Bytes::from(rewritten.into_bytes()))));
+                    this.ended = true;
+                    let mut tail = Vec::new();
+                    if let Some(rewrite) = this.rewrite.as_mut() {
+                        rewrite.finish(&mut tail);
                     }
-                    let guard = self.guard.take();
-                    let patch = replace_observer(&mut self.observer);
-                    if let Some(g) = guard {
-                        g.complete(patch);
+                    let patch = this
+                        .observer
+                        .take()
+                        .map(|observer| observer.finish())
+                        .unwrap_or_default();
+                    if let Some(guard) = this.guard.take() {
+                        guard.complete(patch);
+                    }
+                    this.lease.take();
+                    this.rewrite = None;
+                    if !tail.is_empty() {
+                        return Poll::Ready(Some(Ok(Bytes::from(tail))));
                     }
                     return Poll::Ready(None);
                 }
@@ -1279,36 +1074,9 @@ impl Stream for ObservedStream {
     }
 }
 
-fn replace_observer(observer: &mut ResponseObserver) -> MetricsPatch {
-    let dummy = ResponseObserver::new(
-        observer.manager.clone(),
-        observer.request_id,
-        observer.started,
-        observer.is_sse,
-    );
-    let old = std::mem::replace(observer, dummy);
-    old.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rewrites_model_names_in_json_and_sse_lines() {
-        let input = r#"{"id":"x","model":"owner/Model","choices":[]}"#;
-        let out = rewrite_model_names(input, "owner/Model", "A Alias");
-        assert!(out.contains(r#""model":"A Alias""#));
-        assert!(out.contains(r#""id":"x""#));
-
-        let input = r#"data: {"model": "owner/Model", "choices": []}"#;
-        let out = rewrite_model_names(input, "owner/Model", "b");
-        assert!(out.contains(r#""model":"b""#));
-
-        // Other model names remain unchanged.
-        let input = r#"{"model":"other"}"#;
-        assert_eq!(rewrite_model_names(input, "owner/Model", "b"), input);
-    }
 
     #[test]
     fn percent_decodes_model_ids() {

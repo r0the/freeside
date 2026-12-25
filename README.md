@@ -12,7 +12,9 @@ listener is restricted at the socket level via a CIDR allowlist.
 
 Details and milestones are in [PLAN.md](PLAN.md); the language decision is
 documented in [docs/adr/0001-language-rust.md](docs/adr/0001-language-rust.md),
-and the internal state model in [docs/state-model.md](docs/state-model.md).
+the internal state model in [docs/state-model.md](docs/state-model.md), and
+the streaming I/O and bounded shutdown behavior in
+[docs/streaming-io.md](docs/streaming-io.md).
 
 ## Requirements
 
@@ -57,6 +59,7 @@ Path: `~/.config/freeside/config.json` (or `--config PATH` /
 | `splash.startTimeoutMinutes` | `30` | Maximum wait for `/ready` after startup. |
 | `splash.shutdownTimeoutSeconds` | `30` | Graceful shutdown time before `SIGKILL`. |
 | `splash.drainWaitSeconds` | `120` | Time to wait for running requests before a model switch. `0` = do not wait. |
+| `shutdown.graceSeconds` | `10` | Grace period after `SIGINT`/`SIGTERM` for in-flight requests and streams to finish before forced cancellation. `0` = force immediately. |
 | `splash.logFile` | `~/Library/Logs/Freeside/freeside.log` | JSON Lines log; `null` disables file logging. |
 | `splash.stateFile` | `~/.local/state/freeside/state.json` | PID/model of the running instance; `stats.jsonl` lives alongside it. |
 | `splash.apiKey` | `$SPLASH_API_KEY` or `null` | Internal key toward Splash (never a client key). |
@@ -152,6 +155,20 @@ are **never** forwarded to Splash – only the configured internal
   actions are available on the local listener and for allowed WireGuard
   sources; the `X-Freeside-Action` header protects them against cross-site
   form requests.
+- **Bounded shutdown:** On `SIGINT`/`SIGTERM`, Freeside immediately marks
+  itself as shutting down, rejects new/queued requests with `503
+  shutting_down`, and stops accepting new connections. In-flight requests and
+  SSE streams get up to `shutdown.graceSeconds`; then pending body reads,
+  upstream requests and streams are cancelled/ended, Splash is stopped
+  (`SIGTERM`, then `SIGKILL` after `splash.shutdownTimeoutSeconds`), and the
+  state file is removed. See [docs/streaming-io.md](docs/streaming-io.md).
+- **Bounded request/response streaming:** Request bodies are fully received
+  and size-checked (`maxBodyBytes` -> `413 request_too_large`) before
+  forwarding. Bodies up to 256 KiB stay in memory; larger bodies are spooled
+  to a `0600` temporary file and streamed upstream, with top-level `model`
+  alias rewrites performed incrementally. Responses are always streamed;
+  non-SSE JSON model renaming, SSE line rewriting and usage/metrics observation
+  are incremental and bounded. No live-tail upload streaming (Stage 2).
 - **Robustness:** If the running Splash instance exits unexpectedly, Freeside
   marks the phase as failed, clears the current model, and the next request
   starts the model again. Orphaned Splash processes from the state file are

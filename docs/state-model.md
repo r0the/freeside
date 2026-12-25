@@ -9,7 +9,7 @@ with its own type and its own transition methods:
 | Serving | `Serving` | Lifecycle of the single Splash serving instance |
 | Local availability | `ModelSlot` / `Local` (one per model) | Fact about the local model cache |
 | Preparation | `Option<PrepJob>` (at most one globally) | Running availability check, download or finalization |
-| Lifecycle | `Lifecycle` | `Running` or `ShuttingDown` |
+| Lifecycle | `Lifecycle` | `Running` or `ShuttingDown` (the manager also exposes `ShutdownPhase` `Running` → `Graceful` → `Forced` to cancel waits; see [streaming-io.md](streaming-io.md)) |
 
 Serving and preparation can run at the same time by design (a model is served
 while another model is downloaded), so a single flat enum would only produce

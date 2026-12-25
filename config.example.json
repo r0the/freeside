@@ -16,6 +16,7 @@
     "logFile": "~/Library/Logs/Freeside/freeside.log",
     "stateFile": "~/.local/state/freeside/state.json"
   },
+  "shutdown": { "graceSeconds": 10 },
   "maxBodyBytes": "128M",
   "defaultModel": "Qwen4-35B-A3B",
   "models": [

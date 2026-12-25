@@ -120,7 +120,21 @@ pub struct ConfigFile {
     pub max_body_bytes: Option<SizeSpec>,
     #[serde(default)]
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub shutdown: Option<ShutdownFile>,
     pub models: Vec<ModelFile>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownFile {
+    #[serde(default)]
+    pub grace_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShutdownConfig {
+    pub grace_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +144,7 @@ pub struct Config {
     pub wireguard: WireguardConfig,
     pub splash: SplashConfig,
     pub max_body_bytes: usize,
+    pub shutdown: ShutdownConfig,
     pub models: Vec<Model>,
     pub by_name: HashMap<String, usize>,
     pub default_model: usize,
@@ -434,6 +449,16 @@ impl Config {
             None => 128 * 1024 * 1024,
         };
 
+        let grace_secs = cfg
+            .shutdown
+            .as_ref()
+            .and_then(|s| s.grace_seconds)
+            .unwrap_or(10.0);
+        if !grace_secs.is_finite() || grace_secs < 0.0 {
+            bail!("shutdown.graceSeconds must be a number >= 0");
+        }
+        let grace_ms = (grace_secs * 1000.0).round() as u64;
+
         Ok(Self {
             config_path,
             listen: cfg.listen,
@@ -457,6 +482,7 @@ impl Config {
                 stats_file,
             },
             max_body_bytes,
+            shutdown: ShutdownConfig { grace_ms },
             models,
             by_name,
             default_model,
@@ -563,5 +589,49 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&same_ports).unwrap()).unwrap();
         assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn loads_shutdown_grace_seconds_with_default_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let base = |shutdown: Option<serde_json::Value>| {
+            let mut v = serde_json::json!({
+                "splash": {"command": "splash", "port": 9001},
+                "listen": {"host": "127.0.0.1", "port": 9000},
+                "models": [{"name": "A", "id": "owner/A"}]
+            });
+            if let Some(shutdown) = shutdown {
+                v["shutdown"] = shutdown;
+            }
+            v
+        };
+
+        std::fs::write(&path, serde_json::to_vec(&base(None)).unwrap()).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.shutdown.grace_ms, 10_000);
+
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&base(Some(serde_json::json!({"graceSeconds": 0.25})))).unwrap(),
+        )
+        .unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.shutdown.grace_ms, 250);
+
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&base(Some(serde_json::json!({"graceSeconds": 0})))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(Config::load(&path).unwrap().shutdown.grace_ms, 0);
+
+        for bad in [
+            serde_json::json!({"graceSeconds": -1}),
+            serde_json::json!({"graceSeconds": "ten"}),
+        ] {
+            std::fs::write(&path, serde_json::to_vec(&base(Some(bad))).unwrap()).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
     }
 }

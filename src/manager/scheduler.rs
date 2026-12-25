@@ -1,6 +1,7 @@
 use super::Manager;
 use crate::error::ApiError;
 use crate::logger::Logger;
+use crate::shutdown::{shutting_down_error, wait_for_shutdown};
 use serde_json::{Map, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -44,42 +45,74 @@ impl Manager {
         model: usize,
         kind: QueueKind,
     ) -> Result<Grant, ApiError> {
+        let mut shutdown_rx = self.subscribe_shutdown();
         let rx = {
+            let mut inner = self.inner.lock().await;
+            if inner.lifecycle.is_shutting_down() {
+                return Err(shutting_down_error());
+            }
+            inner.next_queue_id += 1;
+            let previous_model = inner
+                .serving
+                .current_model()
+                .map(|k| self.cfg.models[k].name.clone());
             let (tx, rx) = oneshot::channel();
-            let previous_model = {
-                let mut inner = self.inner.lock().await;
-                inner.next_queue_id += 1;
-                inner
-                    .serving
-                    .current_model()
-                    .map(|k| self.cfg.models[k].name.clone())
-            };
-            self.queue.lock().await.push_back(QueueEntry {
+            // Keep inner locked across the queue push so begin/force_shutdown
+            // (which holds inner while draining) cannot interleave: no entry
+            // can be added after shutdown starts.
+            let mut q = self.queue.lock().await;
+            q.push_back(QueueEntry {
                 model,
                 kind,
                 previous_model,
                 created_at: Instant::now(),
                 tx,
             });
+            drop(q);
+            drop(inner);
             self.wake.notify_one();
             rx
         };
-        match rx.await {
-            Ok(res) => res,
-            Err(_) => Err(ApiError::new(
-                503,
-                "shutting_down",
-                "freeside is shutting down",
-            )),
+        let result = tokio::select! {
+            res = rx => match res {
+                Ok(res) => res,
+                Err(_) => Err(shutting_down_error()),
+            },
+            _ = wait_for_shutdown(&mut shutdown_rx) => Err(shutting_down_error()),
+        };
+        match result {
+            Ok(grant) => {
+                if self.shutdown_phase().is_shutting_down() {
+                    drop(grant);
+                    return Err(shutting_down_error());
+                }
+                Ok(grant)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn drain_queue_with_error(&self, err: ApiError) {
+        let drained: Vec<QueueEntry> = {
+            let mut q = self.queue.lock().await;
+            q.drain(..).collect()
+        };
+        for entry in drained {
+            let _ = entry.tx.send(Err(err.clone()));
         }
     }
 
     pub(super) async fn scheduler_loop(self: Arc<Self>) {
+        let mut shutdown_rx = self.subscribe_shutdown();
         loop {
+            if self.shutdown_phase().is_shutting_down() {
+                self.drain_queue_with_error(shutting_down_error()).await;
+                return;
+            }
             let front_model = loop {
-                if self.is_shutting_down().await {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
+                if self.shutdown_phase().is_shutting_down() {
+                    self.drain_queue_with_error(shutting_down_error()).await;
+                    return;
                 }
                 {
                     let mut q = self.queue.lock().await;
@@ -94,7 +127,13 @@ impl Manager {
                         break f.model;
                     }
                 }
-                self.wake.notified().await;
+                tokio::select! {
+                    _ = self.wake.notified() => {}
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        self.drain_queue_with_error(shutting_down_error()).await;
+                        return;
+                    }
+                }
             };
 
             let current_ready = {
@@ -105,6 +144,10 @@ impl Manager {
             if current_ready == Some(front_model) {
                 // Serve all consecutive queue entries for this model.
                 loop {
+                    if self.shutdown_phase().is_shutting_down() {
+                        self.drain_queue_with_error(shutting_down_error()).await;
+                        return;
+                    }
                     let entry = {
                         let mut q = self.queue.lock().await;
                         while let Some(f) = q.front() {
@@ -141,6 +184,10 @@ impl Manager {
             match self.switch_to(front_model).await {
                 Ok(()) => {}
                 Err(err) => {
+                    if self.shutdown_phase().is_shutting_down() {
+                        self.drain_queue_with_error(shutting_down_error()).await;
+                        return;
+                    }
                     // Fail waiting entries for this model, but leave entries
                     // for other models queued.
                     let mut failed = Vec::new();
@@ -170,7 +217,11 @@ impl Manager {
     }
 
     async fn switch_to(self: &Arc<Self>, target: usize) -> Result<(), ApiError> {
+        let mut shutdown_rx = self.subscribe_shutdown();
         loop {
+            if self.shutdown_phase().is_shutting_down() {
+                return Err(shutting_down_error());
+            }
             let checking = {
                 let inner = self.inner.lock().await;
                 inner.is_checking(target)
@@ -178,20 +229,25 @@ impl Manager {
             if !checking {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = wait_for_shutdown(&mut shutdown_rx) => return Err(shutting_down_error()),
+            }
         }
-        let _operation = self.operation_lock.clone().lock_owned().await;
+        let _operation = tokio::select! {
+            guard = self.operation_lock.clone().lock_owned() => guard,
+            _ = wait_for_shutdown(&mut shutdown_rx) => return Err(shutting_down_error()),
+        };
+        if self.shutdown_phase().is_shutting_down() {
+            return Err(shutting_down_error());
+        }
         if let Some(err) = self.model_unavailable_error(target).await {
             return Err(err);
         }
         let previous = {
             let mut inner = self.inner.lock().await;
-            if inner.lifecycle.is_shutting_down() {
-                return Err(ApiError::new(
-                    503,
-                    "shutting_down",
-                    "freeside is shutting down",
-                ));
+            if inner.lifecycle.is_shutting_down() || self.shutdown_phase().is_shutting_down() {
+                return Err(shutting_down_error());
             }
             inner.pending_switch = Some(target);
             inner.serving.current_model()
@@ -209,88 +265,98 @@ impl Manager {
             ),
         );
 
-        if previous.is_some() && self.active_count.load(Ordering::Acquire) > 0 {
-            let drain = Duration::from_millis(self.cfg.splash.drain_wait_ms);
-            if !drain.is_zero() {
-                let deadline = Instant::now() + drain;
-                loop {
-                    if self.active_count.load(Ordering::Acquire) == 0 {
-                        break;
+        let outcome: Result<(), ApiError> = async {
+            if previous.is_some() && self.active_count.load(Ordering::Acquire) > 0 {
+                let drain = Duration::from_millis(self.cfg.splash.drain_wait_ms);
+                if !drain.is_zero() {
+                    let deadline = Instant::now() + drain;
+                    loop {
+                        if self.shutdown_phase().is_shutting_down() {
+                            return Err(shutting_down_error());
+                        }
+                        if self.active_count.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            self.logger.warn(
+                                "model.switch.drain_timeout",
+                                "Drain timeout expired; terminating running requests",
+                                Map::new(),
+                            );
+                            break;
+                        }
+                        let wait = (deadline - now).min(Duration::from_millis(50));
+                        tokio::select! {
+                            _ = self.lease_notify.notified() => {}
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                                return Err(shutting_down_error());
+                            }
+                        }
                     }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        self.logger.warn(
-                            "model.switch.drain_timeout",
-                            "Drain timeout expired; terminating running requests",
+                }
+            }
+
+            if self.shutdown_phase().is_shutting_down() {
+                return Err(shutting_down_error());
+            }
+            if previous.is_some() || self.child.lock().await.is_some() {
+                self.stop_current().await;
+            }
+            if self.shutdown_phase().is_shutting_down() {
+                return Err(shutting_down_error());
+            }
+
+            match self.start_model(target).await {
+                Ok(()) => {
+                    let elapsed = switch_started.elapsed().as_millis() as u64;
+                    let mut inner = self.inner.lock().await;
+                    inner.last_switch_ms = Some(elapsed);
+                    inner.last_model = previous;
+                    drop(inner);
+                    self.logger.info(
+                        "model.switch.done",
+                        &format!(
+                            "Model {} ready after {} ms (drain started with {} active requests)",
+                            self.cfg.models[target].name, elapsed, active_at_start
+                        ),
+                    );
+                    Ok(())
+                }
+                Err(super::supervisor::StartFailure::Shutdown) => Err(shutting_down_error()),
+                Err(super::supervisor::StartFailure::Message(message)) => {
+                    if let Some(err) = self.model_unavailable_error(target).await {
+                        self.logger.event(
+                            "info",
+                            "model.switch.unavailable",
+                            &format!(
+                                "Model {} was not started: not available locally or still downloading",
+                                self.cfg.models[target].name
+                            ),
+                            Logger::with_fields(vec![
+                                ("model", json!(self.cfg.models[target].name)),
+                                ("upstreamModel", json!(self.cfg.models[target].id)),
+                            ]),
+                        );
+                        Err(err)
+                    } else {
+                        self.logger.error(
+                            "model.switch.failed",
+                            &format!("Model switch failed: {message}"),
                             Map::new(),
                         );
-                        break;
-                    }
-                    let wait = (deadline - now).min(Duration::from_millis(50));
-                    tokio::select! {
-                        _ = self.lease_notify.notified() => {}
-                        _ = tokio::time::sleep(wait) => {}
+                        Err(ApiError::engine_failed(message))
                     }
                 }
             }
         }
+        .await;
 
-        if previous.is_some() || self.child.lock().await.is_some() {
-            self.stop_current().await;
-        }
-
-        let start_result = self.start_model(target).await;
         {
             let mut inner = self.inner.lock().await;
             inner.pending_switch = None;
         }
-        match start_result {
-            Ok(()) => {
-                let elapsed = switch_started.elapsed().as_millis() as u64;
-                let mut inner = self.inner.lock().await;
-                inner.last_switch_ms = Some(elapsed);
-                inner.last_model = previous;
-                // Model history: ready
-                if let Some(entry) = inner.model_history.back_mut()
-                    && entry.model_key == target
-                    && entry.outcome == "ready"
-                {
-                    // already set in start_model
-                }
-                drop(inner);
-                self.logger.info(
-                    "model.switch.done",
-                    &format!(
-                        "Model {} ready after {} ms (drain started with {} active requests)",
-                        self.cfg.models[target].name, elapsed, active_at_start
-                    ),
-                );
-                Ok(())
-            }
-            Err(message) => {
-                if let Some(err) = self.model_unavailable_error(target).await {
-                    self.logger.event(
-                        "info",
-                        "model.switch.unavailable",
-                        &format!(
-                            "Model {} was not started: not available locally or still downloading",
-                            self.cfg.models[target].name
-                        ),
-                        Logger::with_fields(vec![
-                            ("model", json!(self.cfg.models[target].name)),
-                            ("upstreamModel", json!(self.cfg.models[target].id)),
-                        ]),
-                    );
-                    Err(err)
-                } else {
-                    self.logger.error(
-                        "model.switch.failed",
-                        &format!("Model switch failed: {message}"),
-                        Map::new(),
-                    );
-                    Err(ApiError::engine_failed(message))
-                }
-            }
-        }
+        outcome
     }
 }

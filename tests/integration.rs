@@ -23,6 +23,7 @@ struct Options {
     default_model: Option<String>,
     wireguard: Option<Value>,
     drain_wait_seconds: Option<f64>,
+    shutdown_grace_seconds: Option<f64>,
     splash_api_key: Option<String>,
     default_args: Vec<String>,
 }
@@ -38,6 +39,7 @@ impl Default for Options {
             default_model: Some("Model-A".into()),
             wireguard: None,
             drain_wait_seconds: Some(5.0),
+            shutdown_grace_seconds: None,
             splash_api_key: None,
             default_args: Vec::new(),
         }
@@ -90,6 +92,9 @@ impl TestServer {
         if let Some(d) = &opts.default_model {
             cfg["defaultModel"] = json!(d);
         }
+        if let Some(grace) = opts.shutdown_grace_seconds {
+            cfg["shutdown"] = json!({"graceSeconds": grace});
+        }
         let cfg_path = dir.path().join("config.json");
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_freeside"))
@@ -133,6 +138,35 @@ impl TestServer {
         &self.client
     }
 
+    fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn state_file(&self) -> std::path::PathBuf {
+        self._dir.path().join("state.json")
+    }
+
+    fn signal_stop(&self) {
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        }
+    }
+
+    async fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn chat(&self, model: &str, extra: Value) -> reqwest::Response {
         let mut body = json!({
             "model": model,
@@ -164,6 +198,9 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         let pid = self.child.id() as i32;
         unsafe {
             libc::kill(pid, libc::SIGTERM);
@@ -183,6 +220,39 @@ impl Drop for TestServer {
             }
         }
     }
+}
+
+fn process_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    unsafe {
+        if libc::kill(pid, 0) == 0 {
+            return true;
+        }
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn spool_files_for_pid(pid: u32) -> Vec<std::path::PathBuf> {
+    let prefix = format!("freeside-body-p{pid}-");
+    std::fs::read_dir(std::env::temp_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn wait_process_dead(pid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_alive(pid) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!process_alive(pid), "Splash process {pid} is still alive");
 }
 
 #[tokio::test]
@@ -931,4 +1001,286 @@ async fn startup_checks_all_models_without_downloading() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test]
+async fn large_request_body_is_spooled_streamed_and_rewritten() {
+    let srv = TestServer::start(Options {
+        max_body_bytes: Some("4M".into()),
+        ..Default::default()
+    })
+    .await;
+    let pid = srv.child_pid();
+    let content = "p".repeat(600 * 1024);
+    let body = json!({
+        "model": "A Alias",
+        "messages": [{"role": "user", "content": content}],
+        "pad": "q".repeat(300 * 1024),
+        "fakeEcho": "spool-ok"
+    });
+    let res = srv
+        .client()
+        .post(format!("{}/v1/chat/completions", srv.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let value: Value = res.json().await.unwrap();
+    assert_eq!(value["echo"], "spool-ok");
+    assert_eq!(value["servedModel"], "owner/Model-A");
+    assert_eq!(value["model"], "A Alias");
+    assert_eq!(value["usage"]["prompt_tokens"], 100);
+    assert!(
+        spool_files_for_pid(pid).is_empty(),
+        "request spool file was not cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn large_body_over_limit_returns_413_and_cleans_spool() {
+    let srv = TestServer::start(Options {
+        max_body_bytes: Some("300K".into()),
+        ..Default::default()
+    })
+    .await;
+    let pid = srv.child_pid();
+    let body = json!({
+        "model": "a",
+        "messages": [{"role": "user", "content": "x".repeat(400 * 1024)}]
+    });
+    let res = srv
+        .client()
+        .post(format!("{}/v1/chat/completions", srv.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 413);
+    let value: Value = res.json().await.unwrap();
+    assert_eq!(value["error"]["code"], "request_too_large");
+    assert!(spool_files_for_pid(pid).is_empty());
+}
+
+#[tokio::test]
+async fn large_response_is_streamed_with_rewrite_and_metrics() {
+    let srv = TestServer::start(Options::default()).await;
+    let res = srv
+        .chat(
+            "A Alias",
+            json!({
+                "fakeResponsePadBytes": 1_500_000,
+                "fakeInputTokens": 12,
+                "fakeOutputTokens": 3,
+                "fakeCachedTokens": 2
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.headers().get("content-length").is_none(),
+        "transformed response should be chunked without Content-Length"
+    );
+    let value: Value = res.json().await.unwrap();
+    assert_eq!(value["model"], "A Alias");
+    assert_eq!(value["pad"].as_str().unwrap().len(), 1_500_000);
+    assert_eq!(value["usage"]["prompt_tokens"], 12);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status: Value = srv
+            .client()
+            .get(format!("{}/status?format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session = &status["proxy"]["stats"]["session"]["totals"];
+        if session["succeeded"].as_u64().unwrap_or(0) >= 1 {
+            assert_eq!(session["tokensIn"], 12.0);
+            assert_eq!(session["tokensOut"], 3.0);
+            let last = &status["proxy"]["stats"]["lastGeneration"];
+            assert_eq!(last["tokensIn"], 12.0);
+            assert_eq!(last["tokensOut"], 3.0);
+            assert_eq!(last["cachedTokens"], 2.0);
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("metrics were not recorded: {status}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn shutdown_is_bounded_with_stalled_sse_and_cleans_up() {
+    let mut srv = TestServer::start(Options {
+        shutdown_grace_seconds: Some(0.2),
+        ..Default::default()
+    })
+    .await;
+    let res = srv.chat("a", json!({})).await;
+    assert_eq!(res.status(), 200);
+    let first_body: Value = res.json().await.unwrap();
+    let splash_pid = first_body["pid"].as_i64().unwrap() as i32;
+    assert!(srv.state_file().exists());
+
+    let res = srv
+        .chat(
+            "a",
+            json!({"messages": [{"role": "user", "content": "x".repeat(64 * 1024)}], "stream": true, "fakeStreamStallMs": 10000}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let mut stream = res.bytes_stream();
+    use futures_util::StreamExt;
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!first.is_empty());
+
+    let started = Instant::now();
+    srv.signal_stop();
+    let status = tokio::time::timeout(
+        Duration::from_secs(6),
+        srv.wait_exit(Duration::from_secs(6)),
+    )
+    .await
+    .expect("freeside did not exit in time")
+    .expect("missing exit status");
+    assert!(status.success(), "unexpected exit status: {status}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown took too long: {:?}",
+        started.elapsed()
+    );
+    drop(stream);
+    assert!(!srv.state_file().exists(), "state file must be removed");
+    wait_process_dead(splash_pid).await;
+}
+
+#[tokio::test]
+async fn shutdown_cancels_slow_start_and_queued_requests() {
+    let opts = Options {
+        models: json!([
+            {"name": "Model-A", "id": "owner/Model-A", "aliases": ["a", "A Alias"]},
+            {"name": "Model-B", "id": "owner/Model-B", "aliases": ["b"], "args": ["--fake-slow-start-ms", "60000"]}
+        ]),
+        shutdown_grace_seconds: Some(0.2),
+        ..Default::default()
+    };
+    let mut srv = TestServer::start(opts).await;
+    let base = srv.base.clone();
+    let client = srv.client().clone();
+    let first_request = tokio::spawn(async move {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"model": "b", "messages": []}))
+            .send()
+            .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !srv.state_file().exists() {
+        if Instant::now() > deadline {
+            panic!("slow model start did not begin");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let state: Value = serde_json::from_slice(&std::fs::read(srv.state_file()).unwrap()).unwrap();
+    let splash_pid = state["pid"].as_i64().unwrap() as i32;
+    let base = srv.base.clone();
+    let client = srv.client().clone();
+    let second_request = tokio::spawn(async move {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"model": "b", "messages": []}))
+            .send()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    srv.signal_stop();
+    let first = tokio::time::timeout(Duration::from_secs(3), first_request)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status(), 503);
+    let value: Value = first.json().await.unwrap();
+    assert_eq!(value["error"]["code"], "shutting_down");
+    let second = tokio::time::timeout(Duration::from_secs(3), second_request)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.status(), 503);
+    let value: Value = second.json().await.unwrap();
+    assert_eq!(value["error"]["code"], "shutting_down");
+
+    let status = tokio::time::timeout(
+        Duration::from_secs(6),
+        srv.wait_exit(Duration::from_secs(6)),
+    )
+    .await
+    .expect("freeside did not exit in time")
+    .expect("missing exit status");
+    assert!(status.success(), "unexpected exit status: {status}");
+    assert!(!srv.state_file().exists(), "state file must be removed");
+    assert!(
+        !process_alive(splash_pid),
+        "slow-start Splash child still alive"
+    );
+}
+
+#[tokio::test]
+async fn normal_shutdown_removes_state_file_and_stops_splash() {
+    let mut srv = TestServer::start(Options {
+        shutdown_grace_seconds: Some(1.0),
+        ..Default::default()
+    })
+    .await;
+    let res = srv.chat("a", json!({})).await;
+    assert_eq!(res.status(), 200);
+    let value: Value = res.json().await.unwrap();
+    let splash_pid = value["pid"].as_i64().unwrap() as i32;
+    assert!(srv.state_file().exists());
+
+    let started = Instant::now();
+    srv.signal_stop();
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        srv.wait_exit(Duration::from_secs(5)),
+    )
+    .await
+    .expect("freeside did not exit in time")
+    .expect("missing exit status");
+    assert!(status.success(), "unexpected exit status: {status}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(!srv.state_file().exists());
+    wait_process_dead(splash_pid).await;
+}
+
+#[tokio::test]
+async fn idle_shutdown_is_bounded_and_removes_state() {
+    let mut srv = TestServer::start(Options {
+        shutdown_grace_seconds: Some(0.5),
+        ..Default::default()
+    })
+    .await;
+    let started = Instant::now();
+    srv.signal_stop();
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        srv.wait_exit(Duration::from_secs(5)),
+    )
+    .await
+    .expect("freeside did not exit in time")
+    .expect("missing exit status");
+    assert!(status.success(), "unexpected exit status: {status}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!srv.state_file().exists());
 }

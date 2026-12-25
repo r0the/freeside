@@ -4,7 +4,6 @@ use super::state::{
 };
 use super::status::observe_splash_line;
 use crate::config::is_valid_splash_alias_name;
-use crate::error::ApiError;
 use crate::logger::Logger;
 use crate::stats::now_iso;
 use serde_json::{Map, Value, json};
@@ -13,11 +12,17 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 const SPLASH_LOG_MAX_LINES: usize = 100_000;
+
+pub(super) enum StartFailure {
+    Shutdown,
+    Message(String),
+}
 
 impl Manager {
     pub(super) async fn cleanup_stale(&self) {
@@ -81,6 +86,7 @@ impl Manager {
 
     pub(super) async fn stop_current(&self) {
         let child_opt = self.child.lock().await.take();
+        self.serving_pid.store(0, Ordering::Release);
         {
             let mut inner = self.inner.lock().await;
             inner.begin_stopping();
@@ -115,22 +121,14 @@ impl Manager {
         self.logger.info("model.stop", "Splash instance stopped");
     }
 
-    pub(super) async fn start_model(self: &Arc<Self>, model_key: usize) -> Result<(), String> {
+    pub(super) async fn start_model(
+        self: &Arc<Self>,
+        model_key: usize,
+    ) -> Result<(), StartFailure> {
+        if self.shutdown_phase().is_shutting_down() {
+            return Err(StartFailure::Shutdown);
+        }
         let model = &self.cfg.models[model_key];
-        let (instance_id, started, started_at) = {
-            let mut inner = self.inner.lock().await;
-            inner.begin_serving(model_key, &model.name, &model.id)
-        };
-        self.logger.event(
-            "info",
-            "model.start",
-            &format!("Starting Splash for model {}", model.name),
-            Logger::with_fields(vec![
-                ("model", json!(model.name)),
-                ("upstreamModel", json!(model.id)),
-            ]),
-        );
-
         let mut args: Vec<String> = vec![
             "serve".into(),
             "--offline".into(),
@@ -170,35 +168,68 @@ impl Manager {
             });
         }
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = format!("Splash could not be started: {e}");
-                self.mark_start_failed(model_key, &msg, started, &started_at)
-                    .await;
-                return Err(msg);
-            }
-        };
-        let pid = child.id();
-        {
+        let mut stdout_pipe;
+        let mut stderr_pipe;
+        let (instance_id, started, started_at, pid) = {
+            // Lock order child -> inner matches stop_current and the child
+            // monitor. Holding both across the spawn guarantees no new Splash
+            // child is spawned once shutdown has set the lifecycle, and the
+            // child cannot be missed by shutdown cleanup.
+            let mut child_guard = self.child.lock().await;
             let mut inner = self.inner.lock().await;
+            if inner.lifecycle.is_shutting_down() || self.shutdown_phase().is_shutting_down() {
+                return Err(StartFailure::Shutdown);
+            }
+            let (instance_id, started, started_at) =
+                inner.begin_serving(model_key, &model.name, &model.id);
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    let msg = format!("Splash could not be started: {e}");
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    let missing = inner.mark_start_failed(model_key, &msg, elapsed, &started_at);
+                    drop(inner);
+                    drop(child_guard);
+                    self.log_start_failure(model_key, &msg, elapsed, missing);
+                    return Err(StartFailure::Message(msg));
+                }
+            };
+            let pid = child.id();
+            stdout_pipe = child.stdout.take();
+            stderr_pipe = child.stderr.take();
             inner.set_starting_pid(pid);
-        }
-        if let Some(pid) = pid {
-            self.write_state_file(pid, &model.name, &model.id);
-        }
-
-        if let Some(stdout) = child.stdout.take() {
+            if let Some(pid) = pid {
+                self.serving_pid.store(pid as i32, Ordering::Release);
+            }
+            *child_guard = Some(child);
+            if let Some(pid) = pid {
+                self.write_state_file(pid, &model.name, &model.id);
+            }
+            (instance_id, started, started_at, pid)
+        };
+        self.logger.event(
+            "info",
+            "model.start",
+            &format!("Starting Splash for model {}", model.name),
+            Logger::with_fields(vec![
+                ("model", json!(model.name)),
+                ("upstreamModel", json!(model.id)),
+            ]),
+        );
+        if let Some(stdout) = stdout_pipe.take() {
             self.spawn_log_reader(stdout, false);
         }
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = stderr_pipe.take() {
             self.spawn_log_reader(stderr, true);
         }
-        *self.child.lock().await = Some(child);
 
         let deadline = Instant::now() + Duration::from_millis(self.cfg.splash.start_timeout_ms);
         let ready_url = format!("http://127.0.0.1:{}/ready", self.cfg.splash.port);
+        let mut shutdown_rx = self.subscribe_shutdown();
         loop {
+            if self.shutdown_phase().is_shutting_down() {
+                return Err(self.abort_start_for_shutdown().await);
+            }
             // Check child process status
             {
                 let mut guard = self.child.lock().await;
@@ -235,7 +266,7 @@ impl Manager {
                             self.stop_current().await;
                             self.mark_start_failed(model_key, &msg, started, &started_at)
                                 .await;
-                            return Err(msg);
+                            return Err(StartFailure::Message(msg));
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -244,7 +275,7 @@ impl Manager {
                             self.stop_current().await;
                             self.mark_start_failed(model_key, &msg, started, &started_at)
                                 .await;
-                            return Err(msg);
+                            return Err(StartFailure::Message(msg));
                         }
                     }
                 } else {
@@ -252,17 +283,24 @@ impl Manager {
                     let msg = "Splash process is not running".to_string();
                     self.mark_start_failed(model_key, &msg, started, &started_at)
                         .await;
-                    return Err(msg);
+                    return Err(StartFailure::Message(msg));
                 }
             }
 
-            match self
-                .client
-                .get(&ready_url)
-                .timeout(Duration::from_millis(500))
-                .send()
-                .await
-            {
+            if self.shutdown_phase().is_shutting_down() {
+                return Err(self.abort_start_for_shutdown().await);
+            }
+            let ready_result = tokio::select! {
+                res = self
+                    .client
+                    .get(&ready_url)
+                    .timeout(Duration::from_millis(500))
+                    .send() => res,
+                _ = crate::shutdown::wait_for_shutdown(&mut shutdown_rx) => {
+                    return Err(self.abort_start_for_shutdown().await);
+                }
+            };
+            match ready_result {
                 Ok(r) if r.status().is_success() => break,
                 _ => {}
             }
@@ -280,18 +318,26 @@ impl Manager {
                 self.stop_current().await;
                 self.mark_start_failed(model_key, &msg, started, &started_at)
                     .await;
-                return Err(msg);
+                return Err(StartFailure::Message(msg));
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                _ = crate::shutdown::wait_for_shutdown(&mut shutdown_rx) => {
+                    return Err(self.abort_start_for_shutdown().await);
+                }
+            }
         }
 
+        if self.shutdown_phase().is_shutting_down() {
+            return Err(self.abort_start_for_shutdown().await);
+        }
         let elapsed = started.elapsed().as_millis() as u64;
         let Some(pid) = pid else {
             let msg = "Splash process has no PID".to_string();
             self.stop_current().await;
             self.mark_start_failed(model_key, &msg, started, &started_at)
                 .await;
-            return Err(msg);
+            return Err(StartFailure::Message(msg));
         };
         {
             let mut inner = self.inner.lock().await;
@@ -301,7 +347,7 @@ impl Manager {
                 self.stop_current().await;
                 self.mark_start_failed(model_key, &msg, started, &started_at)
                     .await;
-                return Err(msg);
+                return Err(StartFailure::Message(msg));
             };
             inner.model_history.push_back(ModelHistoryEntry {
                 model_key,
@@ -329,6 +375,15 @@ impl Manager {
         );
         self.spawn_child_monitor(instance_id);
         Ok(())
+    }
+
+    async fn abort_start_for_shutdown(&self) -> StartFailure {
+        self.stop_current().await;
+        self.logger.info(
+            "model.start.cancelled",
+            "Model start aborted because Freeside is shutting down",
+        );
+        StartFailure::Shutdown
     }
 
     fn spawn_child_monitor(self: &Arc<Self>, instance_id: u64) {
@@ -430,6 +485,10 @@ impl Manager {
             let mut inner = self.inner.lock().await;
             inner.mark_start_failed(model_key, message, elapsed, started_at)
         };
+        self.log_start_failure(model_key, message, elapsed, missing);
+    }
+
+    fn log_start_failure(&self, model_key: usize, message: &str, elapsed: u64, missing: bool) {
         let model = &self.cfg.models[model_key];
         if missing {
             self.logger.event(
@@ -534,35 +593,6 @@ impl Manager {
                 "readyAt": now_iso(),
             }),
         );
-    }
-
-    pub async fn shutdown(&self) {
-        {
-            let mut inner = self.inner.lock().await;
-            inner.lifecycle = super::state::Lifecycle::ShuttingDown;
-            if let Some(job) = inner.prep.as_mut()
-                && let Some(tx) = job.cancel.take()
-            {
-                let _ = tx.send(());
-            }
-        }
-        {
-            let mut q = self.queue.lock().await;
-            while let Some(e) = q.pop_front() {
-                let _ = e.tx.send(Err(ApiError::new(
-                    503,
-                    "shutting_down",
-                    "freeside is shutting down",
-                )));
-            }
-        }
-        let handle = self.prep_handle.lock().await.take();
-        if let Some(handle) = handle {
-            let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
-        }
-        self.stop_current().await;
-        let _ = fs::remove_file(&self.cfg.splash.state_file);
-        self.logger.info("proxy.stop", "Freeside gestoppt");
     }
 }
 

@@ -1,6 +1,6 @@
 # Freeside – Project Plan
 
-Updated: 2026-12-24
+Updated: 2026-12-25
 
 Freeside is a robust model router for
 [Splash](https://github.com/incoai/splash). It runs exactly one Splash
@@ -314,3 +314,219 @@ keys, sessions, usage events, and audit log.
    reachable (default proposal `10.77.0.0/24`, listener on `:8080`)?
 5. **Later auth:** Should M3 come immediately or only once additional
    networks or people get access? (Not part of the first version.)
+
+## 10. Technical follow-up backlog
+
+Prioritized follow-ups from the architecture review. They do not block the
+first version but should be addressed in the order listed.
+
+### 10.1 Statistics redesign (priority 1, open)
+
+**Problem today:**
+
+- Every finished request is stored twice (`session_records` and
+  `StatsStore.records`), so memory grows with request volume.
+- The 90-day retention is only applied in `StatsStore::load` at startup;
+  during long uptime neither memory nor `stats.jsonl` shrinks.
+- `/status` and `/v1/proxy/stats` re-aggregate all stored records on every poll
+  while holding the central `RouterState` mutex; poll cost is O(all records)
+  and blocks request admission/completion.
+- The JSONL append runs synchronously on the request finish path.
+
+**Goal:**
+
+- Keep the public JSON shape of `/status` (`stats`), `/v1/proxy/stats`
+  (`?range=day|week|month|all`), per-model counters, `lastGeneration` and
+  `modelStarts` unchanged; `.jsonl` remains the persistence format.
+- Bound memory independently of request volume (rollups plus a bounded raw
+  window) and enforce the 90-day retention continuously.
+- Make snapshots O(models × ranges/buckets) instead of O(all records).
+- No statistics file I/O and no full-history scan under the router state lock.
+
+**Design:**
+
+- Introduce a dedicated statistics component (own state/lock or actor task),
+  decoupled from `RouterState`. Request completion only hands over a
+  `StatRecord` (short separate lock or bounded channel; never blocks the
+  request path on disk I/O).
+- Update aggregates incrementally when a record arrives: session totals
+  (process lifetime), per-model counters and time-bucketed rollups (e.g.
+  hour/day) from which `day`/`week`/`month`/`all` are derived without scanning
+  individual records. Reuse `summarize_records` only for tests/verification.
+- Persist records through a background writer/queue; periodically (not only at
+  startup) prune records older than 90 days and compact `stats.jsonl`
+  atomically (temp file + rename). Handle write failures without affecting
+  requests.
+- Keep `modelStarts`/history as a small bounded ring buffer in `RouterState`;
+  do not include it in the statistics rewrite.
+
+**Acceptance criteria:**
+
+- Unit tests prove incremental aggregation matches `summarize_records` for all
+  ranges (`session`, `day`, `week`, `month`, `all`), including local-time range
+  boundaries.
+- Runtime retention/compaction test (records older than 90 days disappear from
+  memory and file without restart).
+- Concurrent append + snapshot tests; partial/corrupt lines are ignored.
+- Soak/benchmark shows bounded memory and poll latency independent of total
+  request count; existing integration tests stay green (`fmt`, `clippy -D
+  warnings`, `cargo test`).
+
+### 10.2 Robust Splash output handling (priority 2, open)
+
+**Problem today:** Download progress and "model is missing locally" detection
+are scraped from human-readable Splash output (`parse_download_line`,
+`line_indicates_missing_model`, `observe_splash_line`). Any wording change in
+Splash silently breaks progress, missing detection or finalization.
+
+**Goal:** Make the router resilient to Splash output changes and surface
+unrecognized output instead of failing silently.
+
+**Design:** Centralize all Splash-specific parsing in one adapter module with
+explicit, versioned fixtures. Prefer structured sources where Splash offers
+them (JSON `/status`, `/ready`, exit codes or machine-readable events) over log
+text. Keep the log parser only as a documented compatibility fallback, log a
+warning when expected markers do not appear, and cover known Splash output
+variants with tests.
+
+**Acceptance:** Adapter tests cover current and historical output fixtures;
+availability/download state depends on structured signals where available;
+unexpected output produces a visible diagnostic without corrupting state.
+
+### 10.3 Bounded, ordered shutdown (priority 2, done)
+
+**Status:** Implemented; see [docs/streaming-io.md](docs/streaming-io.md) for
+the shutdown phases, cancellation points and configuration.
+
+**Problem today:** `serve()` waits without a timeout for graceful shutdown of
+the listener tasks before calling `manager.shutdown()`. The manager's
+`ShuttingDown` flag is only set after the listeners have drained, and open SSE
+streams can delay shutdown indefinitely.
+
+**Goal:** Bounded shutdown that stops accepting new work immediately, rejects
+queued work, and cleans up Splash and the state file reliably.
+
+**Design:** On SIGINT/SIGTERM, set the manager lifecycle to `ShuttingDown`
+first (fail queued requests, block new acquires) and initiate listener
+shutdown. Allow in-flight requests to finish up to a configurable grace period,
+then cancel remaining connections/streams, stop the Splash instance and remove
+the state file. Keep cleanup idempotent and add an overall shutdown deadline.
+
+**Acceptance:** Tests with in-flight SSE stream, queued switch/download and
+idle server prove shutdown finishes within the deadline; queued requests get
+`503 shutting_down`; no orphan Splash process or stale state file remains.
+
+### 10.4 Streaming request/response path (priority 3, Stage 1 done; Stage 2 open)
+
+**Status:** Stage 1 (bounded request/response streaming, no live-tail
+streaming) is implemented; see [docs/streaming-io.md](docs/streaming-io.md).
+Stage 2 (forwarding request bodies before they are fully received/validated,
+i.e. live-tail upload streaming) remains open.
+
+**Problem today:** Request bodies up to `maxBodyBytes` (default 128 MiB) are
+fully buffered in memory, as are non-SSE responses (plus up to 16 MiB of
+observation buffering). Parallel large requests are a memory risk.
+
+**Goal:** Bound per-request memory independently of body/response size while
+preserving OpenAI compatibility, model rewriting, size limits and metrics.
+
+**Design:** Stream request bodies toward Splash instead of buffering the whole
+body; extract the `model` field with a streaming/bounded JSON pre-scan or
+spool larger bodies to a temporary file. Forward responses as a stream in all
+cases; make the metrics observer incremental and bounded (the rewrite path
+already buffers only complete SSE lines). Apply the configured size limit
+before any spooling/buffering and clean up temporary data reliably.
+
+**Acceptance:** Large request/response tests show bounded memory and unchanged
+`413` behaviour, model alias rewriting, SSE streaming and metrics recording.
+
+### 10.5 Remove blocking calls from async paths (priority 3, open)
+
+**Problem today:** `vm_stat` every 3 s, `ps` for orphan detection/process
+metadata and several `std::fs` operations run directly in async tasks and can
+block Tokio worker threads.
+
+**Goal:** Keep the async runtime free of blocking syscalls/process spawns and
+avoid holding state locks while doing I/O.
+
+**Design:** Move process spawning, `vm_stat`, `ps` and filesystem work into
+`tokio::task::spawn_blocking` or dedicated background tasks (batched/periodic
+for memory sampling and state/log writes). Do not hold `RouterState` or job
+locks across blocking sections; use atomic file replacement for state/stats.
+
+**Acceptance:** No blocking subprocess/filesystem calls on async request or
+scheduler paths; behavior and sampling intervals unchanged; tests still pass.
+
+### 10.6 Forward headers via allowlist (priority 3, open)
+
+**Problem today:** Client request headers are forwarded to Splash using a
+denylist (hop-by-hop, `Host`, `Content-Length`, `Authorization`, `x-api-key`).
+Other headers such as `Cookie` or `X-Forwarded-*` are passed through.
+
+**Goal:** Only forward headers the OpenAI-compatible API actually needs.
+
+**Design:** Replace the denylist with an explicit allowlist of safe client
+headers (e.g. `Content-Type`, `Accept`, relevant `OpenAI-*` headers if
+supported) and drop everything else; continue to inject only the configured
+internal `splash.apiKey`. Keep a documented list for future endpoints and test
+that cookies, forwarded headers and auth headers never reach Splash.
+
+**Acceptance:** Tests assert that non-allowlisted client headers (including
+`Cookie`, `X-Forwarded-*`, `Authorization`, `x-api-key`) are absent upstream,
+while supported clients and internal auth continue to work.
+
+### 10.7 Configuration and instance safety (priority 3, open)
+
+**Problem today:** Configuration is loaded once (changes require a restart),
+unknown JSON fields are silently ignored, and there is no single-instance lock
+despite `PLAN.md` mentioning one.
+
+**Goal:** Fail loudly on configuration mistakes, prevent accidental double
+instances and make configuration changes safe.
+
+**Design:** Reject unknown fields (`deny_unknown_fields`) with clear error
+messages; add a single-instance lock/pid file tied to the config/state
+directory preventing a second Freeside from managing the same Splash
+instance. Optionally add validated configuration reload (SIGHUP or control
+action) that atomically swaps the config or rejects invalid changes while
+keeping the old configuration.
+
+**Acceptance:** Unknown config keys fail startup with a clear message; a
+second instance exits cleanly without touching the running instance; reload
+(if implemented) preserves service on invalid input and has tests.
+
+### 10.8 Status page assets and CSP (priority 4, open)
+
+**Problem today:** The status page embeds inline CSS/JavaScript, requiring
+`'unsafe-inline'` in the CSP, and its JavaScript has no automated tests.
+
+**Goal:** Remove inline-script relaxation and make the status page testable
+while keeping it lean and server-rendered.
+
+**Design:** Serve the status page's CSS/JS as embedded same-origin assets
+(e.g. `/assets/status.js`, `/assets/status.css`) or use per-response nonces,
+and tighten CSP to `script-src 'self'` without `'unsafe-inline'`. Add tests for
+asset routes, MIME types, caching and CSP headers plus a lightweight DOM/JS
+behaviour test (e.g. with a headless runtime or isolated unit tests).
+
+**Acceptance:** CSP contains no `'unsafe-inline'` for scripts; status page
+works on local and WireGuard listeners; asset routes and basic interactions
+are covered by tests.
+
+### 10.9 Platform isolation (priority 4, open)
+
+**Problem today:** Process-group handling via `libc`/`pre_exec`, `ps`,
+`vm_stat` and LaunchAgent generation are Unix/macOS-specific and mixed into
+manager modules.
+
+**Goal:** Keep macOS as the supported target but isolate platform-specific
+code so it is documented, replaceable and degrades cleanly elsewhere.
+
+**Design:** Move platform code behind `#[cfg]` modules or a small platform
+trait (process groups/signals, memory sampling, service installation) with
+no-op or portable fallbacks. Prefer portable Rust/process APIs where they fit
+and document the supported platform matrix.
+
+**Acceptance:** Platform-specific code lives in dedicated modules; non-Unix
+builds (or at least `cargo check` on a non-macOS target) compile with clean
+fallbacks; behaviour on macOS is unchanged and covered by existing tests.
