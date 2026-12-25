@@ -136,18 +136,25 @@ are **never** forwarded to Splash – only the configured internal
   model_not_available` with a hint to use the status page; failed start → `503
   engine_failed`; upstream unreachable → `503 upstream_unavailable`; body too
   large → `413 request_too_large`.
-- **Model downloads:** Freeside starts Splash in offline mode. A running download can be cancelled from the status page; the process is stopped and partial cache data is kept for the next attempt. If a model is not
-  present locally, the request fails immediately instead of waiting for a
-  download. The download button on the local status page starts a separate
-  Splash process without a timeout. The model list shows local availability,
-  download progress, finalization, and errors. Once a download is complete,
-  Freeside stops the serving instance if necessary, lets the preparation
-  process finish, and marks the model as available. The previous model is
-  restarted only on the next request. The download action is available on the
-  local listener and for allowed WireGuard sources; the action header protects
-  it against cross-site form requests.
-- **Robustness:** Orphaned Splash processes from the state file are cleaned
-  up on startup if their command line matches Splash and the port.
+- **Model downloads:** Freeside starts Splash in offline mode. At startup it
+  checks all configured models for local availability without downloading; if
+  a model is not present locally, the request fails immediately with `409`
+  instead of waiting for a download. The status page shows local availability,
+  download progress, finalization, and errors, and can start an
+  availability check or a separate Splash preparation process without a
+  timeout. A running check or download can be cancelled until finalization
+  begins; the process is stopped and partial cache data is kept for the next
+  attempt. Before the prepared model starts loading, its process is paused
+  while the serving instance is drained and stopped, so two models do not load
+  concurrently. Once preparation is complete, the model is marked available;
+  the previous model is restarted only on the next request. The control
+  actions are available on the local listener and for allowed WireGuard
+  sources; the `X-Freeside-Action` header protects them against cross-site
+  form requests.
+- **Robustness:** If the running Splash instance exits unexpectedly, Freeside
+  marks the phase as failed, clears the current model, and the next request
+  starts the model again. Orphaned Splash processes from the state file are
+  cleaned up on startup if their command line matches Splash and the port.
   `SIGINT`/`SIGTERM` stops Splash cleanly.
 - **Logs/statistics:** JSON Lines in `splash.logFile`, request statistics in
   `stats.jsonl` (90 days). No secrets or prompt content in logs.
@@ -174,8 +181,9 @@ cargo test
 
 The integration tests start the binary against the Rust test double
 `src/bin/fake_splash.rs` (no Node.js dependency) and cover model resolution,
-alias rewriting, streaming, model switching, drain, failure cases, header
-sanitization, body limits, and the WireGuard allowlist.
+alias rewriting, streaming, model switching, drain, failure and crash cases,
+availability checks, download cancellation, header sanitization, body limits,
+and the WireGuard allowlist.
 
 ## HTTPS (later)
 
