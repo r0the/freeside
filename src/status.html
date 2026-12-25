@@ -412,6 +412,7 @@
   function availabilityLabel(state) {
     return ({
       unknown: 'Not checked',
+      checking: 'Checking',
       available: 'Available',
       missing: 'Not downloaded',
       downloading: 'Downloading',
@@ -422,8 +423,8 @@
 
   function availabilityClass(state) {
     if (state === 'available') return 'ok';
-    if (state === 'downloading' || state === 'finalizing') return 'warn';
-    if (state === 'failed') return 'err';
+    if (state === 'checking' || state === 'downloading' || state === 'finalizing') return 'warn';
+    if (state === 'missing' || state === 'failed') return 'err';
     return '';
   }
 
@@ -440,6 +441,8 @@
       html += `<div class="progress local-progress ${pct === null ? 'indeterminate' : ''}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${pct === null ? '' : ` aria-valuenow="${Math.round(pct)}"`}>
         <span${pct === null ? '' : ` style="width:${pct}%"`}></span>
       </div><div class="local-meta">${esc(detail)}${d.bytesPerSecond ? ` · ${esc(fmtBytes(d.bytesPerSecond))}/s` : ''}${d.etaSeconds ? ` · ETA ${esc(fmtDuration(d.etaSeconds * 1000))}` : ''}</div>`;
+    } else if (state === 'checking') {
+      html += '<div class="local-meta">Checking local cache …</div>';
     } else if (state === 'finalizing') {
       html += '<div class="local-meta">Preparing model …</div>';
     }
@@ -447,8 +450,10 @@
       html += `<div class="local-meta" title="${esc(a.error)}">${esc(String(a.error).slice(0, 80))}</div>`;
     }
     if (canControl && m.configured !== false) {
-      if (state === 'downloading' || state === 'finalizing') {
-        html += '<div class="local-actions"><button class="small" disabled>Downloading …</button></div>';
+      if (state === 'checking' || state === 'downloading') {
+        html += `<div class="local-actions"><button class="small" data-cancel-model="${esc(m.name || m.id)}">Cancel</button></div>`;
+      } else if (state === 'finalizing') {
+        html += '<div class="local-actions"><button class="small" disabled>Finalizing …</button></div>';
       } else if (state === 'unknown' || state === 'missing' || state === 'failed') {
         const label = state === 'failed' ? 'Retry' : (state === 'missing' ? 'Download' : 'Check & prepare');
         html += `<div class="local-actions"><button class="small" data-download-model="${esc(m.name || m.id)}"${anyDownloading ? ' disabled title="Another download is running"' : ''}>${label}</button></div>`;
@@ -461,7 +466,7 @@
     const el = $('models-list');
     const models = Array.isArray(p.models) ? p.models : [];
     const canControl = p.controlEnabled === true;
-    const anyDownloading = models.some((m) => ['downloading', 'finalizing'].includes(m.availability && m.availability.state));
+    const anyDownloading = models.some((m) => ['checking', 'downloading', 'finalizing'].includes(m.availability && m.availability.state));
     $('models-count').textContent = `${models.length} models`;
     if (!models.length) {
       el.innerHTML = '<div class="empty">No models configured.</div>';
@@ -602,10 +607,12 @@
         <thead><tr><th>Time</th><th>Model</th><th>Result</th><th class="num">Duration</th><th>Error</th></tr></thead>
         <tbody>${starts.map((m) => {
           const ok = m.outcome === 'ready';
+          const notAvailable = m.outcome === 'not_available';
+          const label = ok ? 'Ready' : (notAvailable ? 'Not downloaded' : 'Failed');
           return `<tr>
             <td>${esc(fmtDateTime(m.startedAt))}</td>
             <td class="wrap">${esc(m.model || '–')}</td>
-            <td>${badge(ok ? 'Ready' : 'Failed', ok ? 'ok' : 'err')}</td>
+            <td>${badge(label, ok ? 'ok' : 'err')}</td>
             <td class="num">${esc(fmtDuration(m.durationMs))}</td>
             <td class="wrap">${esc(m.error || '–')}</td>
           </tr>`;
@@ -848,6 +855,30 @@
   });
 
   let latestProxy = null;
+  $('models-list').addEventListener('click', async (ev) => {
+    const cancelBtn = ev.target.closest('button[data-cancel-model]');
+    if (!cancelBtn || cancelBtn.disabled) return;
+    const model = cancelBtn.dataset.cancelModel;
+    if (!window.confirm(`Cancel the download of ${model}?`)) return;
+    cancelBtn.disabled = true;
+    try {
+      const res = await fetch('/v1/proxy/download/cancel', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-freeside-action': 'cancel' },
+        body: JSON.stringify({ model }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
+      const banner = $('banner');
+      banner.textContent = `Cancelling ${model} …`;
+      banner.classList.remove('hidden');
+      setTimeout(() => { if (banner.textContent.startsWith('Cancelling ')) banner.classList.add('hidden'); }, 4000);
+    } catch (err) {
+      const banner = $('banner');
+      banner.textContent = `Download could not be cancelled: ${err && err.message ? err.message : err}`;
+      banner.classList.remove('hidden');
+    }
+  });
   $('models-list').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('button[data-download-model]');
     if (!btn || btn.disabled) return;

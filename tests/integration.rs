@@ -418,7 +418,6 @@ async fn wireguard_allowlist_allows_listed_source() {
     let res = srv
         .client()
         .post(format!("{wg}/v1/proxy/download"))
-        .header("x-freeside-action", "download")
         .json(&json!({"model": "Model-A"}))
         .send()
         .await
@@ -433,7 +432,7 @@ async fn wireguard_allowlist_allows_listed_source() {
         .json()
         .await
         .unwrap();
-    assert_eq!(status["proxy"]["controlEnabled"], false);
+    assert_eq!(status["proxy"]["controlEnabled"], true);
 }
 
 #[tokio::test]
@@ -531,13 +530,39 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
             json!({"messages": [{"role": "user", "content": "hi"}]}),
         )
         .await;
-    assert_eq!(response.status(), 503);
+    assert_eq!(response.status(), 409);
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "missing model request should fail fast"
     );
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["code"], "model_not_available");
+    let status: Value = server
+        .client()
+        .get(format!("{}/status?format=json", server.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["proxy"]["error"].is_null());
+    let model = status["proxy"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "Model-A")
+        .unwrap();
+    assert_eq!(model["availability"]["state"], "missing");
+    assert_eq!(model["state"], "not_loaded");
+    let starts = status["proxy"]["stats"]["modelStarts"].as_array().unwrap();
+    assert_eq!(starts.last().unwrap()["outcome"], "not_available");
+    let log = std::fs::read_to_string(server._dir.path().join("freeside.log")).unwrap();
+    assert!(log.contains("model.local.missing"));
+    assert!(
+        !log.lines()
+            .any(|line| line.contains("model.start_failed") && line.contains("Model-A"))
+    );
 
     // Start the background preparation from the status page action.
     let started_download = server
@@ -578,6 +603,52 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
         .unwrap();
     assert_eq!(model["availability"]["state"], "downloading");
     assert_eq!(status["proxy"]["controlEnabled"], true);
+    assert!(status["proxy"]["error"].is_null());
+
+    // The running preparation can be cancelled.
+    let cancelled = server
+        .client()
+        .post(format!("{}/v1/proxy/download/cancel", server.base))
+        .header("x-freeside-action", "cancel")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), 202);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status: Value = server
+            .client()
+            .get(format!("{}/status?format=json", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let model = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "Model-A")
+            .unwrap();
+        if model["availability"]["state"] == "missing" {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("download was not cancelled: {model}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let restarted = server
+        .client()
+        .post(format!("{}/v1/proxy/download", server.base))
+        .header("x-freeside-action", "download")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restarted.status(), 202);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -612,4 +683,111 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
         )
         .await;
     assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn checking_an_available_model_does_not_download_it() {
+    let cache = tempfile::tempdir().unwrap();
+    // Model-A is already present in the simulated local cache.
+    let marker = cache.path().join("owner_Model_A.ready");
+    std::fs::write(&marker, b"ready\n").unwrap();
+    let opts = Options {
+        default_args: vec![
+            "--fake-cache-dir".into(),
+            cache.path().to_string_lossy().into_owned(),
+            "--fake-download-delay-ms".into(),
+            "10000".into(),
+        ],
+        ..Options::default()
+    };
+    let server = TestServer::start(opts).await;
+    let started = Instant::now();
+    let res = server
+        .client()
+        .post(format!("{}/v1/proxy/download", server.base))
+        .header("x-freeside-action", "download")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 202);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let status: Value = server
+            .client()
+            .get(format!("{}/status?format=json", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let model = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "Model-A")
+            .unwrap();
+        if model["availability"]["state"] == "available" {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("local model was not recognized without downloading: {model}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let status: Value = server
+        .client()
+        .get(format!("{}/status?format=json", server.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["proxy"]["downloads"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn startup_checks_all_models_without_downloading() {
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(cache.path().join("owner_Model_A.ready"), b"ready\n").unwrap();
+    let opts = Options {
+        default_args: vec![
+            "--fake-cache-dir".into(),
+            cache.path().to_string_lossy().into_owned(),
+            "--fake-download-delay-ms".into(),
+            "10000".into(),
+        ],
+        ..Options::default()
+    };
+    let server = TestServer::start(opts).await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let status: Value = server
+            .client()
+            .get(format!("{}/status?format=json", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let models = status["proxy"]["models"].as_array().unwrap();
+        let state = |name: &str| {
+            models.iter().find(|m| m["name"] == name).unwrap()["availability"]["state"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        if state("Model-A") == "available" && state("Model-B") == "missing" {
+            assert!(status["proxy"]["downloads"].as_array().unwrap().is_empty());
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("startup check did not finish: {models:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

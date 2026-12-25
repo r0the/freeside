@@ -124,7 +124,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         let wg_state = Arc::new(http::AppState {
             manager: manager.clone(),
             require_allowlist: true,
-            allow_control: false,
+            allow_control: true,
         });
         Some(http::build_router(wg_state))
     } else {

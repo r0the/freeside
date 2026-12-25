@@ -312,7 +312,7 @@ async fn handle_inner(
             return Err(ApiError::new(
                 403,
                 "forbidden",
-                "model downloads can only be started on the local listener",
+                "model downloads are disabled on this listener",
             ));
         }
         // A custom header cannot be sent by a cross-origin HTML form and
@@ -346,6 +346,46 @@ async fn handle_inner(
             return Err(ApiError::model_not_found(&requested));
         };
         let result = manager.start_download(model_key).await?;
+        return Ok(json_response(StatusCode::ACCEPTED, result));
+    }
+
+    if path == "/v1/proxy/download/cancel" && method == Method::POST {
+        if !allow_control {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "model downloads are disabled on this listener",
+            ));
+        }
+        let action = headers
+            .get("x-freeside-action")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if action != "cancel" {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "missing X-Freeside-Action header",
+            ));
+        }
+        let limit = cfg.max_body_bytes.min(1024 * 1024);
+        let body_bytes = read_body(body, limit).await?;
+        let payload: Value = if body_bytes.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(&body_bytes)
+                .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON body"))?
+        };
+        let requested = payload
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.models[cfg.default_model].name.clone());
+        let Some(model_key) = cfg.resolve(&requested) else {
+            return Err(ApiError::model_not_found(&requested));
+        };
+        let result = manager.cancel_download(model_key).await?;
         return Ok(json_response(StatusCode::ACCEPTED, result));
     }
 

@@ -106,7 +106,8 @@ key.
 | `GET /v1/models` | Configured models/aliases plus live metadata of the loaded model. |
 | `GET /v1/models/{id}` | Single model entry (ID or alias, URL-encoded). |
 | `POST /v1/proxy/switch` | Body `{"model":"…"}` or empty for `defaultModel`: preload/switch the model. |
-| `POST /v1/proxy/download` | Local listener only, requires header `X-Freeside-Action: download`; body `{"model":"…"}`: start a model download/preparation in a separate process. |
+| `POST /v1/proxy/download` | Requires header `X-Freeside-Action: download`; body `{"model":"…"}`: start a model download/preparation in a separate process. |
+| `POST /v1/proxy/download/cancel` | Requires header `X-Freeside-Action: cancel`; body `{"model":"…"}`: cancel a running download; partial cache data is kept. |
 | `GET /v1/responses/{id}` | Forwarded to the running Splash instance. |
 | `DELETE /v1/responses/{id}` | Forwarded to the running Splash instance. |
 | `GET /health` | `200` while Freeside is running. |
@@ -131,19 +132,20 @@ are **never** forwarded to Splash – only the configured internal
   process group (`SIGTERM`, then `SIGKILL`), and starts the new model.
 - **Queue:** FIFO; requests for the same loaded model are served
   concurrently, model switches are processed in order.
-- **Errors:** Unknown model → `404 model_not_found`; model not downloaded → `503
+- **Errors:** Unknown model → `404 model_not_found`; model not downloaded → `409
   model_not_available` with a hint to use the status page; failed start → `503
   engine_failed`; upstream unreachable → `503 upstream_unavailable`; body too
   large → `413 request_too_large`.
-- **Model downloads:** Freeside starts Splash in offline mode. If a model is not
+- **Model downloads:** Freeside starts Splash in offline mode. A running download can be cancelled from the status page; the process is stopped and partial cache data is kept for the next attempt. If a model is not
   present locally, the request fails immediately instead of waiting for a
   download. The download button on the local status page starts a separate
   Splash process without a timeout. The model list shows local availability,
   download progress, finalization, and errors. Once a download is complete,
   Freeside stops the serving instance if necessary, lets the preparation
   process finish, and marks the model as available. The previous model is
-  restarted only on the next request. Downloads are not available over the
-  WireGuard listener.
+  restarted only on the next request. The download action is available on the
+  local listener and for allowed WireGuard sources; the action header protects
+  it against cross-site form requests.
 - **Robustness:** Orphaned Splash processes from the state file are cleaned
   up on startup if their command line matches Splash and the port.
   `SIGINT`/`SIGTERM` stops Splash cleanly.

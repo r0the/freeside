@@ -429,7 +429,7 @@ async fn main() {
         }
     }
 
-    if args.download_delay_ms > 0 {
+    if args.download_delay_ms > 0 && !args.offline {
         println!(
             "Fetching 1 file(s), 2.00 GB, from {}@fake; cached files are reused.",
             args.model
@@ -455,8 +455,8 @@ async fn main() {
     if let Some(dir) = &args.cache_dir {
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(cache_marker(dir, &args.model), b"ready\n");
-        println!("Loading · {}", args.model);
     }
+    println!("Loading · {}", args.model);
 
     let listener = match TcpListener::bind(("127.0.0.1", args.port)).await {
         Ok(l) => l,
