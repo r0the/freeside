@@ -750,7 +750,6 @@ impl Manager {
             inner.splash_log = log;
             instance_id
         };
-        let _ = instance_id;
         let started = Instant::now();
         self.logger.event(
             "info",
@@ -937,7 +936,91 @@ impl Manager {
                 ("pid", json!(pid)),
             ]),
         );
+        self.spawn_child_monitor(instance_id);
         Ok(())
+    }
+
+    fn spawn_child_monitor(self: &Arc<Self>, instance_id: u64) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let exited = {
+                    let mut guard = mgr.child.lock().await;
+                    let Some(child) = guard.as_mut() else {
+                        return;
+                    };
+                    {
+                        let inner = mgr.inner.lock().await;
+                        if inner.instance_seq != instance_id
+                            || inner.shutting_down
+                            || inner.phase != Phase::Ready
+                        {
+                            return;
+                        }
+                    }
+                    let pid = child.id();
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let _ = guard.take();
+                            Some((pid, status.to_string()))
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            let _ = guard.take();
+                            Some((pid, format!("could not read process status: {e}")))
+                        }
+                    }
+                };
+                if let Some((pid, detail)) = exited {
+                    mgr.handle_unexpected_child_exit(instance_id, pid, &detail)
+                        .await;
+                    return;
+                }
+            }
+        });
+    }
+
+    async fn handle_unexpected_child_exit(&self, instance_id: u64, pid: Option<u32>, detail: &str) {
+        let (model_name, upstream_model) = {
+            let mut inner = self.inner.lock().await;
+            if inner.instance_seq != instance_id
+                || inner.shutting_down
+                || inner.phase != Phase::Ready
+            {
+                return;
+            }
+            let current = inner.current_model;
+            inner.phase = Phase::Failed;
+            inner.current_model = None;
+            inner.pid = None;
+            inner.ready_at = None;
+            inner.loading_progress = None;
+            let msg = format!(
+                "Splash{} was unexpectedly terminated ({detail})",
+                pid.map(|p| format!(" (PID {p})")).unwrap_or_default()
+            );
+            inner.error = Some(msg.clone());
+            (
+                current.map(|k| self.cfg.models[k].name.clone()),
+                current.map(|k| self.cfg.models[k].id.clone()),
+            )
+        };
+        let _ = fs::remove_file(&self.cfg.splash.state_file);
+        self.logger.error(
+            "model.crashed",
+            &format!(
+                "Splash{} for {} was unexpectedly terminated ({detail})",
+                pid.map(|p| format!(" (PID {p})")).unwrap_or_default(),
+                model_name.as_deref().unwrap_or("unknown model")
+            ),
+            Logger::with_fields(vec![
+                ("model", json!(model_name)),
+                ("upstreamModel", json!(upstream_model)),
+                ("pid", json!(pid)),
+                ("detail", json!(detail)),
+            ]),
+        );
     }
 
     async fn mark_start_failed(&self, model_key: usize, message: &str, started: Instant) {

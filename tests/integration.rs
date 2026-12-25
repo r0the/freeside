@@ -351,6 +351,50 @@ async fn failed_start_returns_engine_failed_and_recovers() {
 }
 
 #[tokio::test]
+async fn crash_is_detected_and_next_request_restarts_model() {
+    let srv = TestServer::start(Options::default()).await;
+    let res = srv.chat("a", json!({})).await;
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    let pid = body["pid"].as_i64().unwrap() as i32;
+
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status: Value = srv
+            .client()
+            .get(format!("{}/status?format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if status["proxy"]["phase"] == "failed" {
+            assert!(status["proxy"]["currentModel"].is_null());
+            assert!(
+                status["proxy"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unexpectedly")
+            );
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("crash was not detected: {status}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let res = srv.chat("a", json!({})).await;
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_ne!(body["pid"].as_i64().unwrap() as i32, pid);
+}
+
+#[tokio::test]
 async fn body_too_large() {
     let opts = Options {
         max_body_bytes: Some("64".into()),
