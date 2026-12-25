@@ -417,13 +417,14 @@
       missing: 'Not downloaded',
       downloading: 'Downloading',
       finalizing: 'Finalizing',
+      cancelling: 'Cancelling',
       failed: 'Failed',
     })[state] || state || 'Unknown';
   }
 
   function availabilityClass(state) {
     if (state === 'available') return 'ok';
-    if (state === 'checking' || state === 'downloading' || state === 'finalizing') return 'warn';
+    if (state === 'checking' || state === 'downloading' || state === 'finalizing' || state === 'cancelling') return 'warn';
     if (state === 'missing' || state === 'failed') return 'err';
     return '';
   }
@@ -445,6 +446,8 @@
       html += '<div class="local-meta">Checking local cache …</div>';
     } else if (state === 'finalizing') {
       html += '<div class="local-meta">Preparing model …</div>';
+    } else if (state === 'cancelling') {
+      html += '<div class="local-meta">Cancelling …</div>';
     }
     if (state === 'failed' && a.error) {
       html += `<div class="local-meta" title="${esc(a.error)}">${esc(String(a.error).slice(0, 80))}</div>`;
@@ -452,6 +455,8 @@
     if (canControl && m.configured !== false) {
       if (state === 'checking' || state === 'downloading') {
         html += `<div class="local-actions"><button class="small" data-cancel-model="${esc(m.name || m.id)}">Cancel</button></div>`;
+      } else if (state === 'cancelling') {
+        html += '<div class="local-actions"><button class="small" disabled>Cancelling …</button></div>';
       } else if (state === 'finalizing') {
         html += '<div class="local-actions"><button class="small" disabled>Finalizing …</button></div>';
       } else if (state === 'unknown' || state === 'missing' || state === 'failed') {
@@ -466,7 +471,7 @@
     const el = $('models-list');
     const models = Array.isArray(p.models) ? p.models : [];
     const canControl = p.controlEnabled === true;
-    const anyDownloading = models.some((m) => ['checking', 'downloading', 'finalizing'].includes(m.availability && m.availability.state));
+    const anyDownloading = models.some((m) => ['checking', 'downloading', 'finalizing', 'cancelling'].includes(m.availability && m.availability.state));
     $('models-count').textContent = `${models.length} models`;
     if (!models.length) {
       el.innerHTML = '<div class="empty">No models configured.</div>';
@@ -869,11 +874,14 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
+      cancelBtn.textContent = 'Cancelling …';
       const banner = $('banner');
       banner.textContent = `Cancelling ${model} …`;
       banner.classList.remove('hidden');
       setTimeout(() => { if (banner.textContent.startsWith('Cancelling ')) banner.classList.add('hidden'); }, 4000);
     } catch (err) {
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = 'Cancel';
       const banner = $('banner');
       banner.textContent = `Download could not be cancelled: ${err && err.message ? err.message : err}`;
       banner.classList.remove('hidden');

@@ -24,6 +24,7 @@ pub enum AvailabilityState {
     Missing,
     Downloading,
     Finalizing,
+    Cancelling,
     Failed,
 }
 
@@ -36,6 +37,7 @@ impl AvailabilityState {
             AvailabilityState::Missing => "missing",
             AvailabilityState::Downloading => "downloading",
             AvailabilityState::Finalizing => "finalizing",
+            AvailabilityState::Cancelling => "cancelling",
             AvailabilityState::Failed => "failed",
         }
     }
@@ -1230,6 +1232,7 @@ impl Manager {
             AvailabilityState::Finalizing => {
                 "The download is complete and the model is being finalized.".to_string()
             }
+            AvailabilityState::Cancelling => "The download is being cancelled.".to_string(),
             AvailabilityState::Failed => {
                 format!(
                     "The last download failed: {}. Retry it on the Freeside status page.",
@@ -1289,7 +1292,8 @@ impl Manager {
                 }
                 AvailabilityState::Checking
                 | AvailabilityState::Downloading
-                | AvailabilityState::Finalizing => {
+                | AvailabilityState::Finalizing
+                | AvailabilityState::Cancelling => {
                     return Err(ApiError::new(
                         409,
                         "download_in_progress",
@@ -1452,11 +1456,11 @@ impl Manager {
     pub async fn cancel_download(&self, model_key: usize) -> Result<Value, ApiError> {
         let mut slot = self.download_job.lock().await;
         let Some(job) = slot.as_mut() else {
-            return Err(ApiError::new(
-                409,
-                "no_download",
-                "No model download is currently running",
-            ));
+            return Ok(json!({
+                "object": "proxy.download.cancel",
+                "model": self.cfg.models[model_key].name,
+                "status": "not_running",
+            }));
         };
         if job.model_key != model_key {
             return Err(ApiError::new(
@@ -1468,22 +1472,40 @@ impl Manager {
                 ),
             ));
         }
-        let state = {
-            let inner = self.inner.lock().await;
-            inner
-                .availability
-                .get(model_key)
-                .map(|a| a.state)
-                .unwrap_or(AvailabilityState::Unknown)
+        let previous_state = {
+            let mut inner = self.inner.lock().await;
+            let Some(av) = inner.availability.get_mut(model_key) else {
+                return Err(ApiError::new(500, "internal_error", "unknown model"));
+            };
+            match av.state {
+                AvailabilityState::Cancelling => {
+                    return Ok(json!({
+                        "object": "proxy.download.cancel",
+                        "model": self.cfg.models[model_key].name,
+                        "status": "cancelling",
+                    }));
+                }
+                AvailabilityState::Checking | AvailabilityState::Downloading => {
+                    let previous = av.state;
+                    av.state = AvailabilityState::Cancelling;
+                    av.updated_at = now_iso();
+                    previous
+                }
+                _ => {
+                    return Err(ApiError::new(
+                        409,
+                        "not_cancellable",
+                        "The download can no longer be cancelled",
+                    ));
+                }
+            }
         };
-        if state != AvailabilityState::Checking && state != AvailabilityState::Downloading {
-            return Err(ApiError::new(
-                409,
-                "not_cancellable",
-                "The download can no longer be cancelled",
-            ));
-        }
         let Some(tx) = job.cancel.take() else {
+            let mut inner = self.inner.lock().await;
+            if let Some(av) = inner.availability.get_mut(model_key) {
+                av.state = previous_state;
+                av.updated_at = now_iso();
+            }
             return Err(ApiError::new(
                 409,
                 "not_cancellable",
@@ -1527,11 +1549,42 @@ impl Manager {
             av.updated_at = now_iso();
             if matches!(
                 state,
-                AvailabilityState::Available | AvailabilityState::Missing
+                AvailabilityState::Unknown
+                    | AvailabilityState::Available
+                    | AvailabilityState::Missing
             ) {
                 av.progress = None;
             }
         }
+    }
+
+    async fn mark_available_after_check(&self, model_key: usize) -> bool {
+        let mut inner = self.inner.lock().await;
+        let Some(av) = inner.availability.get_mut(model_key) else {
+            return false;
+        };
+        if av.state != AvailabilityState::Checking {
+            return false;
+        }
+        av.state = AvailabilityState::Available;
+        av.error = None;
+        av.progress = None;
+        av.updated_at = now_iso();
+        true
+    }
+
+    async fn begin_finalizing(&self, model_key: usize) -> bool {
+        let mut inner = self.inner.lock().await;
+        let Some(av) = inner.availability.get_mut(model_key) else {
+            return false;
+        };
+        if av.state != AvailabilityState::Downloading && av.state != AvailabilityState::Checking {
+            return false;
+        }
+        av.state = AvailabilityState::Finalizing;
+        av.error = None;
+        av.updated_at = now_iso();
+        true
     }
 
     async fn observe_download_line(&self, model_key: usize, line: &str) {
@@ -2723,9 +2776,13 @@ async fn run_prep_process(
             }
         }
         terminate_process_group(&mut child).await;
+        if found
+            && (cancel_rx.try_recv().is_ok() || !mgr.mark_available_after_check(model_key).await)
+        {
+            found = false;
+            cancelled = true;
+        }
         if found {
-            mgr.set_availability(model_key, AvailabilityState::Available, None)
-                .await;
             mgr.logger.event(
                 "info",
                 "model.local.available",
@@ -2740,12 +2797,8 @@ async fn run_prep_process(
         }
         if cancelled {
             if !mgr.is_shutting_down().await {
-                mgr.set_availability(
-                    model_key,
-                    AvailabilityState::Missing,
-                    Some("check was cancelled".into()),
-                )
-                .await;
+                mgr.set_availability(model_key, AvailabilityState::Unknown, None)
+                    .await;
             }
             mgr.clear_download_job(model_key).await;
             return;
@@ -2793,14 +2846,27 @@ async fn run_prep_process(
             mgr.clear_download_job(model_key).await;
             return;
         }
-        {
+        let transitioned_to_download = {
             let mut inner = mgr.inner.lock().await;
-            if let Some(av) = inner.availability.get_mut(model_key) {
+            if let Some(av) = inner.availability.get_mut(model_key)
+                && av.state == AvailabilityState::Checking
+            {
                 av.state = AvailabilityState::Downloading;
                 av.progress = Some(DownloadProgress::initial());
                 av.loading_started = false;
                 av.updated_at = now_iso();
+                true
+            } else {
+                false
             }
+        };
+        if !transitioned_to_download {
+            if !mgr.is_shutting_down().await {
+                mgr.set_availability(model_key, AvailabilityState::Unknown, None)
+                    .await;
+            }
+            mgr.clear_download_job(model_key).await;
+            return;
         }
     }
 
@@ -2871,12 +2937,10 @@ async fn run_prep_process(
                     }
                 }
                 let op_guard = mgr.operation_lock.clone().lock_owned().await;
-                if cancel_rx.try_recv().is_ok() {
+                if cancel_rx.try_recv().is_ok() || !mgr.begin_finalizing(model_key).await {
                     cancelled = true;
                     break;
                 }
-                mgr.set_availability(model_key, AvailabilityState::Finalizing, None)
-                    .await;
                 mgr.stop_serving_for_download().await;
                 guard = Some(op_guard);
                 if let Some(pid) = prep_pid {
@@ -2906,8 +2970,10 @@ async fn run_prep_process(
         {
             if guard.is_none() {
                 let op_guard = mgr.operation_lock.clone().lock_owned().await;
-                mgr.set_availability(model_key, AvailabilityState::Finalizing, None)
-                    .await;
+                if cancel_rx.try_recv().is_ok() || !mgr.begin_finalizing(model_key).await {
+                    cancelled = true;
+                    break;
+                }
                 mgr.stop_serving_for_download().await;
                 guard = Some(op_guard);
             }
@@ -2947,12 +3013,8 @@ async fn run_prep_process(
         );
     } else if cancelled {
         if !mgr.is_shutting_down().await {
-            mgr.set_availability(
-                model_key,
-                AvailabilityState::Missing,
-                Some("download was cancelled".into()),
-            )
-            .await;
+            mgr.set_availability(model_key, AvailabilityState::Missing, None)
+                .await;
         }
     } else {
         let detail = {

@@ -709,6 +709,16 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
         .await
         .unwrap();
     assert_eq!(cancelled.status(), 202);
+    // Cancelling an already cancelling download is idempotent.
+    let cancelled_again = server
+        .client()
+        .post(format!("{}/v1/proxy/download/cancel", server.base))
+        .header("x-freeside-action", "cancel")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled_again.status(), 202);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let status: Value = server
