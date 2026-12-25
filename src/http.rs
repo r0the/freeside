@@ -130,12 +130,13 @@ async fn handle(
     let path = uri.path().to_string();
     let manager = state.manager.clone();
     let allow_control = state.allow_control;
+    let started = Instant::now();
     match handle_inner(
-        manager,
+        manager.clone(),
         allow_control,
-        method,
+        method.clone(),
         uri,
-        path,
+        path.clone(),
         headers,
         query,
         req.into_body(),
@@ -144,7 +145,52 @@ async fn handle(
     .await
     {
         Ok(res) => res,
-        Err(err) => err.into_response(),
+        Err(err) => {
+            // Errors detected while forwarding already finish their request
+            // record inside the handler; log all other rejections here.
+            let already_logged = matches!(
+                err.code.as_deref(),
+                Some("upstream_unavailable" | "upstream_error")
+            );
+            if !already_logged {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let error_code = err.code.clone();
+                let status = err.status;
+                let message = format!("{} {} -> - ({status}, {duration_ms} ms)", method, path);
+                manager.logger.event(
+                    "info",
+                    "request.finish",
+                    &message,
+                    crate::logger::Logger::with_fields(vec![
+                        ("requestId", json!(null)),
+                        ("method", json!(method.as_str())),
+                        ("path", json!(path)),
+                        ("model", json!(null)),
+                        ("upstreamModel", json!(null)),
+                        ("statusCode", json!(status)),
+                        ("outcome", json!("error")),
+                        ("errorCode", json!(error_code)),
+                        ("streaming", json!(false)),
+                        ("durationMs", json!(duration_ms)),
+                        ("queueWaitMs", json!(null)),
+                    ]),
+                );
+                manager.logger.warn(
+                    "request.error",
+                    &format!("{} {} -> -: {}", method, path, err.message),
+                    crate::logger::Logger::with_fields(vec![
+                        ("requestId", json!(null)),
+                        ("method", json!(method.as_str())),
+                        ("path", json!(path)),
+                        ("model", json!(null)),
+                        ("statusCode", json!(status)),
+                        ("errorCode", json!(error_code)),
+                        ("error", json!(err.message)),
+                    ]),
+                );
+            }
+            err.into_response()
+        }
     }
 }
 
