@@ -17,6 +17,106 @@ use tokio::sync::{Mutex, Notify, oneshot};
 const SPLASH_LOG_MAX_LINES: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvailabilityState {
+    Unknown,
+    Available,
+    Missing,
+    Downloading,
+    Finalizing,
+    Failed,
+}
+
+impl AvailabilityState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AvailabilityState::Unknown => "unknown",
+            AvailabilityState::Available => "available",
+            AvailabilityState::Missing => "missing",
+            AvailabilityState::Downloading => "downloading",
+            AvailabilityState::Finalizing => "finalizing",
+            AvailabilityState::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DownloadProgress {
+    done_bytes: f64,
+    total_bytes: Option<f64>,
+    percent: Option<f64>,
+    bytes_per_second: Option<f64>,
+    eta_seconds: Option<f64>,
+    updated_at: String,
+    updated_instant: Instant,
+}
+
+impl DownloadProgress {
+    fn initial() -> Self {
+        Self {
+            done_bytes: 0.0,
+            total_bytes: None,
+            percent: None,
+            bytes_per_second: None,
+            eta_seconds: None,
+            updated_at: now_iso(),
+            updated_instant: Instant::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ModelAvailability {
+    state: AvailabilityState,
+    error: Option<String>,
+    progress: Option<DownloadProgress>,
+    loading_started: bool,
+    updated_at: String,
+}
+
+impl ModelAvailability {
+    fn unknown() -> Self {
+        Self {
+            state: AvailabilityState::Unknown,
+            error: None,
+            progress: None,
+            loading_started: false,
+            updated_at: now_iso(),
+        }
+    }
+
+    fn as_json(&self) -> Value {
+        let progress = self.progress.as_ref().map(|p| {
+            let percent = p.percent.or_else(|| {
+                p.total_bytes
+                    .filter(|t| *t > 0.0)
+                    .map(|t| (p.done_bytes / t * 100.0).clamp(0.0, 100.0))
+            });
+            json!({
+                "doneBytes": p.done_bytes.round(),
+                "totalBytes": p.total_bytes.map(|v| v.round()),
+                "percent": percent,
+                "bytesPerSecond": p.bytes_per_second,
+                "etaSeconds": p.eta_seconds,
+                "updatedAt": p.updated_at,
+            })
+        });
+        json!({
+            "state": self.state.as_str(),
+            "localAvailable": self.state == AvailabilityState::Available,
+            "error": self.error,
+            "updatedAt": self.updated_at,
+            "download": progress,
+        })
+    }
+}
+
+struct ActiveDownload {
+    model_key: usize,
+    cancel: Option<oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Stopped,
     Starting,
@@ -141,6 +241,7 @@ struct Inner {
     memory_samples: VecDeque<Value>,
     downloads: BTreeMap<String, Value>,
     loading_progress: Option<Value>,
+    availability: Vec<ModelAvailability>,
     stats_store: StatsStore,
 }
 
@@ -186,6 +287,8 @@ pub struct Manager {
     lease_notify: Notify,
     active_count: AtomicUsize,
     child: Mutex<Option<Child>>,
+    download_job: Mutex<Option<ActiveDownload>>,
+    operation_lock: Arc<Mutex<()>>,
 }
 
 impl Manager {
@@ -195,6 +298,9 @@ impl Manager {
             .build()
             .expect("http client");
         let stats_store = StatsStore::load(Some(cfg.splash.stats_file.clone()));
+        let availability = (0..cfg.models.len())
+            .map(|_| ModelAvailability::unknown())
+            .collect();
         let mgr = Arc::new(Self {
             cfg,
             logger,
@@ -226,6 +332,7 @@ impl Manager {
                 memory_samples: VecDeque::new(),
                 downloads: BTreeMap::new(),
                 loading_progress: None,
+                availability,
                 stats_store,
             }),
             queue: Mutex::new(VecDeque::new()),
@@ -233,6 +340,8 @@ impl Manager {
             lease_notify: Notify::new(),
             active_count: AtomicUsize::new(0),
             child: Mutex::new(None),
+            download_job: Mutex::new(None),
+            operation_lock: Arc::new(Mutex::new(())),
         });
         mgr.cleanup_stale().await;
         let scheduler_mgr = mgr.clone();
@@ -411,17 +520,25 @@ impl Manager {
             match self.switch_to(front_model).await {
                 Ok(()) => {}
                 Err(err) => {
-                    // Respond to all waiting entries with the error.
-                    let mut drained = Vec::new();
+                    // Fail waiting entries for this model, but leave entries
+                    // for other models queued.
+                    let mut failed = Vec::new();
                     {
                         let mut q = self.queue.lock().await;
+                        let mut keep = VecDeque::new();
                         while let Some(e) = q.pop_front() {
-                            drained.push(e);
+                            if e.model == front_model {
+                                failed.push(e);
+                            } else {
+                                keep.push_back(e);
+                            }
                         }
+                        *q = keep;
                     }
-                    for e in drained {
+                    for e in failed {
                         let _ = e.tx.send(Err(err.clone()));
                     }
+                    self.wake.notify_one();
                 }
             }
         }
@@ -432,6 +549,10 @@ impl Manager {
     }
 
     async fn switch_to(self: &Arc<Self>, target: usize) -> Result<(), ApiError> {
+        let _operation = self.operation_lock.clone().lock_owned().await;
+        if let Some(err) = self.model_unavailable_error(target).await {
+            return Err(err);
+        }
         let previous = {
             let mut inner = self.inner.lock().await;
             if inner.shutting_down {
@@ -521,7 +642,11 @@ impl Manager {
                     &format!("Model switch failed: {message}"),
                     Map::new(),
                 );
-                Err(ApiError::engine_failed(message))
+                if let Some(err) = self.model_unavailable_error(target).await {
+                    Err(err)
+                } else {
+                    Err(ApiError::engine_failed(message))
+                }
             }
         }
     }
@@ -597,6 +722,7 @@ impl Manager {
 
         let mut args: Vec<String> = vec![
             "serve".into(),
+            "--offline".into(),
             "--model".into(),
             model.id.clone(),
             "--port".into(),
@@ -668,6 +794,24 @@ impl Manager {
                     match c.try_wait() {
                         Ok(Some(status)) => {
                             drop(guard);
+                            // Give the stderr reader a moment to deliver the
+                            // final error line before classifying the failure.
+                            for _ in 0..10 {
+                                let saw_missing = {
+                                    let inner = self.inner.lock().await;
+                                    inner
+                                        .splash_log
+                                        .lines
+                                        .iter()
+                                        .rev()
+                                        .take(80)
+                                        .any(|l| line_indicates_missing_model(&l.line))
+                                };
+                                if saw_missing {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
                             let msg = format!("Splash exited during startup ({status})");
                             self.stop_current().await;
                             self.mark_start_failed(model_key, &msg, started).await;
@@ -719,6 +863,12 @@ impl Manager {
             inner.ready_at = Some(now_iso());
             inner.error = None;
             inner.loading_progress = None;
+            if let Some(av) = inner.availability.get_mut(model_key) {
+                av.state = AvailabilityState::Available;
+                av.error = None;
+                av.updated_at = now_iso();
+                av.progress = None;
+            }
             let started_at = inner.started_at.clone();
             let ready_at = inner.ready_at.clone();
             inner.model_history.push_back(ModelHistoryEntry {
@@ -752,6 +902,19 @@ impl Manager {
         let elapsed = started.elapsed().as_millis() as u64;
         {
             let mut inner = self.inner.lock().await;
+            let missing = inner
+                .splash_log
+                .lines
+                .iter()
+                .rev()
+                .take(80)
+                .any(|l| line_indicates_missing_model(&l.line));
+            if missing && let Some(av) = inner.availability.get_mut(model_key) {
+                av.state = AvailabilityState::Missing;
+                av.error = Some(message.to_string());
+                av.updated_at = now_iso();
+                av.progress = None;
+            }
             inner.phase = Phase::Failed;
             inner.error = Some(message.to_string());
             inner.pid = None;
@@ -861,6 +1024,15 @@ impl Manager {
                 )));
             }
         }
+        let job = self.download_job.lock().await.take();
+        if let Some(mut job) = job {
+            if let Some(tx) = job.cancel.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = job.handle.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
+            }
+        }
         self.stop_current().await;
         let _ = fs::remove_file(&self.cfg.splash.state_file);
         self.logger.info("proxy.stop", "Freeside gestoppt");
@@ -868,6 +1040,260 @@ impl Manager {
 
     pub async fn phase(&self) -> Phase {
         self.inner.lock().await.phase
+    }
+
+    pub async fn model_unavailable_error(&self, model_key: usize) -> Option<ApiError> {
+        let inner = self.inner.lock().await;
+        let av = inner.availability.get(model_key)?;
+        let name = &self.cfg.models[model_key].name;
+        let (detail, retry) = match av.state {
+            AvailabilityState::Unknown | AvailabilityState::Available => return None,
+            AvailabilityState::Missing => (
+                "It is not available locally. Start the download on the Freeside status page."
+                    .to_string(),
+                Some(30),
+            ),
+            AvailabilityState::Downloading => {
+                let pct = av
+                    .progress
+                    .as_ref()
+                    .and_then(|p| p.percent)
+                    .map(|p| format!(" ({p:.0}%)"))
+                    .unwrap_or_default();
+                (format!("It is being downloaded{pct}."), Some(10))
+            }
+            AvailabilityState::Finalizing => (
+                "The download is complete and the model is being finalized.".to_string(),
+                Some(10),
+            ),
+            AvailabilityState::Failed => (
+                format!(
+                    "The last download failed: {}. Retry it on the Freeside status page.",
+                    av.error.as_deref().unwrap_or("unknown error")
+                ),
+                Some(30),
+            ),
+        };
+        let mut err = ApiError::new(
+            503,
+            "model_not_available",
+            format!("Model {name} is not available. {detail}"),
+        );
+        err.retry_after = retry;
+        Some(err)
+    }
+
+    pub async fn start_download(self: &Arc<Self>, model_key: usize) -> Result<Value, ApiError> {
+        let mut job_slot = self.download_job.lock().await;
+        if let Some(job) = job_slot.as_ref() {
+            return Err(ApiError::new(
+                409,
+                "download_in_progress",
+                format!(
+                    "A download for {} is already in progress",
+                    self.cfg.models[job.model_key].name
+                ),
+            ));
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.shutting_down {
+                return Err(ApiError::new(
+                    503,
+                    "shutting_down",
+                    "freeside is shutting down",
+                ));
+            }
+            let Some(av) = inner.availability.get_mut(model_key) else {
+                return Err(ApiError::new(500, "internal_error", "unknown model"));
+            };
+            match av.state {
+                AvailabilityState::Available => {
+                    return Err(ApiError::new(
+                        409,
+                        "already_available",
+                        format!(
+                            "{} is already available locally",
+                            self.cfg.models[model_key].name
+                        ),
+                    ));
+                }
+                AvailabilityState::Downloading | AvailabilityState::Finalizing => {
+                    return Err(ApiError::new(
+                        409,
+                        "download_in_progress",
+                        format!(
+                            "{} is already being downloaded",
+                            self.cfg.models[model_key].name
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+            av.state = AvailabilityState::Downloading;
+            av.error = None;
+            av.progress = Some(DownloadProgress::initial());
+            av.loading_started = false;
+            av.updated_at = now_iso();
+        }
+        let (tx, rx) = oneshot::channel();
+        *job_slot = Some(ActiveDownload {
+            model_key,
+            cancel: Some(tx),
+            handle: None,
+        });
+        let availability = {
+            let inner = self.inner.lock().await;
+            inner
+                .availability
+                .get(model_key)
+                .map(ModelAvailability::as_json)
+                .unwrap_or(Value::Null)
+        };
+        self.logger.event(
+            "info",
+            "model.download.start",
+            &format!(
+                "Starting background preparation for {}",
+                self.cfg.models[model_key].name
+            ),
+            Logger::with_fields(vec![
+                ("model", json!(self.cfg.models[model_key].name)),
+                ("upstreamModel", json!(self.cfg.models[model_key].id)),
+            ]),
+        );
+        let mgr = self.clone();
+        let handle = tokio::spawn(async move {
+            run_download_process(mgr, model_key, rx).await;
+        });
+        if let Some(job) = job_slot.as_mut() {
+            job.handle = Some(handle);
+        }
+        Ok(json!({
+            "object": "proxy.download",
+            "model": self.cfg.models[model_key].name,
+            "availability": availability,
+        }))
+    }
+
+    async fn clear_download_job(&self, model_key: usize) {
+        let mut slot = self.download_job.lock().await;
+        if slot.as_ref().map(|j| j.model_key) == Some(model_key) {
+            *slot = None;
+        }
+    }
+
+    async fn set_availability(
+        &self,
+        model_key: usize,
+        state: AvailabilityState,
+        error: Option<String>,
+    ) {
+        let mut inner = self.inner.lock().await;
+        if let Some(av) = inner.availability.get_mut(model_key) {
+            av.state = state;
+            av.error = error;
+            av.updated_at = now_iso();
+            if matches!(
+                state,
+                AvailabilityState::Available | AvailabilityState::Missing
+            ) {
+                av.progress = None;
+            }
+        }
+    }
+
+    async fn observe_download_line(&self, model_key: usize, line: &str) {
+        let parsed = parse_download_line(line);
+        let lower = line.trim().to_lowercase();
+        let starts_loading = lower.starts_with("loading")
+            || lower.starts_with("warming up")
+            || lower.starts_with("ready");
+        if parsed.is_none() && !starts_loading {
+            return;
+        }
+        let mut inner = self.inner.lock().await;
+        let (parsed_percent, updated_at) = {
+            let Some(av) = inner.availability.get_mut(model_key) else {
+                return;
+            };
+            if av.state != AvailabilityState::Downloading
+                && av.state != AvailabilityState::Finalizing
+            {
+                return;
+            }
+            if starts_loading {
+                av.loading_started = true;
+                av.updated_at = now_iso();
+            }
+            let Some(parsed) = parsed.as_ref() else {
+                return;
+            };
+            let now = Instant::now();
+            let prev = av.progress.get_or_insert_with(DownloadProgress::initial);
+            let elapsed = now.duration_since(prev.updated_instant).as_secs_f64();
+            let delta = parsed.done_bytes - prev.done_bytes;
+            if delta > 0.0 && elapsed >= 0.05 {
+                let rate = delta / elapsed;
+                prev.bytes_per_second = Some(rate);
+                prev.eta_seconds = (parsed.total_bytes > parsed.done_bytes && rate > 0.0)
+                    .then(|| (parsed.total_bytes - parsed.done_bytes) / rate);
+            }
+            prev.done_bytes = parsed.done_bytes;
+            prev.total_bytes = Some(parsed.total_bytes);
+            prev.percent = Some(parsed.percent.unwrap_or_else(|| {
+                if parsed.total_bytes > 0.0 {
+                    (parsed.done_bytes / parsed.total_bytes * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            }));
+            prev.updated_at = now_iso();
+            prev.updated_instant = now;
+            av.updated_at = now_iso();
+            (prev.percent, prev.updated_at.clone())
+        };
+        let Some(parsed) = parsed else {
+            return;
+        };
+        // Keep the legacy top-level download list in sync as well.
+        inner.downloads.insert(
+            parsed.repo.clone(),
+            json!({
+                "repo": parsed.repo,
+                "state": if parsed_percent.unwrap_or(0.0) >= 100.0 { "done" } else { "downloading" },
+                "doneBytes": parsed.done_bytes.round(),
+                "totalBytes": parsed.total_bytes.round(),
+                "percent": parsed_percent,
+                "updatedAt": updated_at,
+            }),
+        );
+    }
+
+    async fn stop_serving_for_download(&self) {
+        if self.active_count.load(Ordering::Acquire) > 0 {
+            let drain = Duration::from_millis(self.cfg.splash.drain_wait_ms);
+            if !drain.is_zero() {
+                let deadline = Instant::now() + drain;
+                loop {
+                    if self.active_count.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait = (deadline - now).min(Duration::from_millis(50));
+                    tokio::select! {
+                        _ = self.lease_notify.notified() => {}
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+        }
+        if self.child.lock().await.is_some() {
+            self.stop_current().await;
+        }
     }
 
     pub async fn ready_info(&self) -> (bool, String, Option<String>) {
@@ -1395,6 +1821,7 @@ impl Manager {
         let memory_samples: Vec<Value>;
         let downloads: Vec<Value>;
         let loading_progress: Option<Value>;
+        let availability_json: Vec<Value>;
         {
             let inner = self.inner.lock().await;
             let now = Instant::now();
@@ -1449,6 +1876,11 @@ impl Manager {
             memory_samples = inner.memory_samples.iter().cloned().collect();
             downloads = inner.downloads.values().cloned().collect();
             loading_progress = inner.loading_progress.clone();
+            availability_json = inner
+                .availability
+                .iter()
+                .map(ModelAvailability::as_json)
+                .collect();
         }
         let recent_output: Vec<Value> = {
             let log = self.splash_log_snapshot(0, 50).await;
@@ -1479,11 +1911,19 @@ impl Manager {
         });
         let live = self.fetch_upstream_models().await;
         let models = self.model_entries(live.as_ref()).await;
+        let cfg = &self.cfg;
         let status_models: Vec<Value> = models
             .iter()
             .map(|m| {
+                let name = m.get("name").cloned().unwrap_or_else(|| m.get("id").cloned().unwrap_or(Value::Null));
+                let availability = name
+                    .as_str()
+                    .and_then(|n| cfg.resolve(n))
+                    .and_then(|k| availability_json.get(k))
+                    .cloned()
+                    .unwrap_or_else(|| json!({"state": "unknown", "localAvailable": false}));
                 json!({
-                    "name": m.get("name").cloned().unwrap_or_else(|| m.get("id").cloned().unwrap_or(Value::Null)),
+                    "name": name,
                     "id": m.get("upstreamId").cloned().unwrap_or_else(|| m.get("id").cloned().unwrap_or(Value::Null)),
                     "aliases": m.get("aliases").cloned().unwrap_or(json!([])),
                     "lora": m.get("lora").cloned().unwrap_or(Value::Null),
@@ -1494,6 +1934,7 @@ impl Manager {
                     "state": m.get("state").cloned().unwrap_or(json!("not_loaded")),
                     "readyAt": m.get("readyAt").cloned().unwrap_or(Value::Null),
                     "lastError": m.get("lastError").cloned().unwrap_or(Value::Null),
+                    "availability": availability,
                 })
             })
             .collect();
@@ -1645,6 +2086,47 @@ fn sample_host_memory() -> Option<Value> {
     }))
 }
 
+struct ParsedDownload {
+    repo: String,
+    done_bytes: f64,
+    total_bytes: f64,
+    percent: Option<f64>,
+}
+
+fn parse_download_line(line: &str) -> Option<ParsedDownload> {
+    // "Downloading repo: 0.50 of 2.00 GB (25%)"
+    let rest = line.strip_prefix("Downloading ")?;
+    let (repo, tail) = rest.split_once(": ")?;
+    let nums: Vec<&str> = tail
+        .split_whitespace()
+        .filter(|s| s.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .collect();
+    if nums.len() < 2 {
+        return None;
+    }
+    let done = nums[0].parse::<f64>().ok()?;
+    let total = nums[1].parse::<f64>().ok()?;
+    let percent = tail
+        .rfind('(')
+        .and_then(|i| tail[i + 1..].split('%').next())
+        .and_then(|s| s.parse::<f64>().ok());
+    Some(ParsedDownload {
+        repo: repo.to_string(),
+        done_bytes: (done * 1e9).round(),
+        total_bytes: (total * 1e9).round(),
+        percent,
+    })
+}
+
+fn line_indicates_missing_model(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    lower.contains("hf_hub_offline")
+        || lower.contains("not installed")
+        || lower.contains("not available locally")
+        || lower.contains("model is missing")
+        || lower.contains("no local model")
+}
+
 fn observe_splash_line(inner: &mut Inner, line: &str) {
     // "Warming up · 3 of 10 steps"
     if let Some(rest) = line.strip_prefix("Warming up · ") {
@@ -1656,36 +2138,298 @@ fn observe_splash_line(inner: &mut Inner, line: &str) {
                 Some(json!({"stage": "warming_up", "step": step, "totalSteps": total}));
         }
     }
-    // "Downloading repo: 0.50 of 2.00 GB (25%)"
-    if let Some(rest) = line.strip_prefix("Downloading ")
-        && let Some((repo, tail)) = rest.split_once(": ")
-    {
-        let nums: Vec<&str> = tail
-            .split_whitespace()
-            .filter(|s| s.chars().all(|c| c.is_ascii_digit() || c == '.'))
-            .collect();
-        if nums.len() >= 2
-            && let (Ok(done), Ok(total)) = (nums[0].parse::<f64>(), nums[1].parse::<f64>())
-        {
-            let percent = tail
-                .rfind('(')
-                .and_then(|i| tail[i + 1..].split('%').next())
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            inner.downloads.insert(
-                repo.to_string(),
-                json!({
-                    "repo": repo,
-                    "state": if percent >= 100.0 { "done" } else { "downloading" },
-                    "doneBytes": (done * 1e9).round(),
-                    "totalBytes": (total * 1e9).round(),
-                    "percent": percent,
-                    "updatedAt": now_iso(),
-                }),
-            );
-        }
+    if let Some(parsed) = parse_download_line(line) {
+        let percent = parsed.percent.unwrap_or_else(|| {
+            if parsed.total_bytes > 0.0 {
+                (parsed.done_bytes / parsed.total_bytes * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        });
+        inner.downloads.insert(
+            parsed.repo.clone(),
+            json!({
+                "repo": parsed.repo,
+                "state": if percent >= 100.0 { "done" } else { "downloading" },
+                "doneBytes": parsed.done_bytes.round(),
+                "totalBytes": parsed.total_bytes.round(),
+                "percent": percent,
+                "updatedAt": now_iso(),
+            }),
+        );
     }
     if line.starts_with("Ready") {
         inner.loading_progress = None;
     }
+}
+
+fn free_local_port() -> Option<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    listener.local_addr().ok().map(|a| a.port())
+}
+
+async fn terminate_process_group(child: &mut Child) {
+    let pid = child.id();
+    if let Some(pid) = pid {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+    }
+    let timeout = Duration::from_secs(5);
+    if tokio::time::timeout(timeout, child.wait()).await.is_ok() {
+        return;
+    }
+    if let Some(pid) = pid {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn run_download_process(
+    mgr: Arc<Manager>,
+    model_key: usize,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let model = &mgr.cfg.models[model_key];
+    let Some(prep_port) = free_local_port() else {
+        mgr.set_availability(
+            model_key,
+            AvailabilityState::Failed,
+            Some("could not allocate an internal port".into()),
+        )
+        .await;
+        mgr.clear_download_job(model_key).await;
+        return;
+    };
+    let mut args: Vec<String> = vec![
+        "serve".into(),
+        "--model".into(),
+        model.id.clone(),
+        "--port".into(),
+        prep_port.to_string(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--no-webui".into(),
+    ];
+    args.extend(mgr.cfg.splash.default_args.iter().cloned());
+    args.extend(model.args.iter().cloned());
+
+    let mut cmd = Command::new(&mgr.cfg.splash.command);
+    cmd.args(&args);
+    cmd.kill_on_drop(true);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.envs(&mgr.cfg.splash.env);
+    cmd.envs(&model.env);
+    if let Some(key) = &mgr.cfg.splash.api_key {
+        cmd.env("SPLASH_API_KEY", key);
+    }
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let msg = format!("Download process could not be started: {e}");
+            mgr.logger.error("model.download.failed", &msg, Map::new());
+            mgr.set_availability(model_key, AvailabilityState::Failed, Some(msg))
+                .await;
+            mgr.clear_download_job(model_key).await;
+            return;
+        }
+    };
+    let prep_pid = child.id();
+    mgr.logger.event(
+        "info",
+        "model.download.process",
+        &format!("Preparing {} in background", model.name),
+        Logger::with_fields(vec![
+            ("model", json!(model.name)),
+            ("upstreamModel", json!(model.id)),
+            ("pid", json!(prep_pid)),
+            ("port", json!(prep_port)),
+        ]),
+    );
+
+    let recent: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    if let Some(stdout) = child.stdout.take() {
+        let mgr2 = mgr.clone();
+        let recent2 = recent.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let cleaned = crate::logger::strip_ansi(&line);
+                if cleaned.trim().is_empty() {
+                    continue;
+                }
+                {
+                    let mut r = recent2.lock().await;
+                    if r.len() >= 20 {
+                        r.pop_front();
+                    }
+                    r.push_back(cleaned.clone());
+                }
+                mgr2.observe_download_line(model_key, &cleaned).await;
+                mgr2.logger
+                    .event("info", "model.download.output", &cleaned, Map::new());
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let mgr2 = mgr.clone();
+        let recent2 = recent.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let cleaned = crate::logger::strip_ansi(&line);
+                if cleaned.trim().is_empty() {
+                    continue;
+                }
+                {
+                    let mut r = recent2.lock().await;
+                    if r.len() >= 20 {
+                        r.pop_front();
+                    }
+                    r.push_back(cleaned.clone());
+                }
+                mgr2.logger
+                    .event("info", "model.download.stderr", &cleaned, Map::new());
+            }
+        });
+    }
+
+    let ready_url = format!("http://127.0.0.1:{prep_port}/ready");
+    let mut guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+    let mut success = false;
+    let mut cancelled = false;
+    let mut exit_message: Option<String> = None;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !success && !cancelled {
+                    exit_message = Some(format!("preparation process exited ({status})"));
+                }
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                exit_message = Some(format!("could not read preparation process status: {e}"));
+                break;
+            }
+        }
+
+        if guard.is_none() {
+            let loading_started = {
+                let inner = mgr.inner.lock().await;
+                inner
+                    .availability
+                    .get(model_key)
+                    .map(|a| a.loading_started)
+                    .unwrap_or(false)
+            };
+            if loading_started {
+                let op_guard = mgr.operation_lock.clone().lock_owned().await;
+                mgr.set_availability(model_key, AvailabilityState::Finalizing, None)
+                    .await;
+                mgr.stop_serving_for_download().await;
+                guard = Some(op_guard);
+            } else {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        cancelled = true;
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(75)) => {}
+                }
+                continue;
+            }
+        }
+
+        if let Ok(r) = mgr
+            .client
+            .get(&ready_url)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await
+            && r.status().is_success()
+        {
+            if guard.is_none() {
+                let op_guard = mgr.operation_lock.clone().lock_owned().await;
+                mgr.set_availability(model_key, AvailabilityState::Finalizing, None)
+                    .await;
+                mgr.stop_serving_for_download().await;
+                guard = Some(op_guard);
+            }
+            success = true;
+            break;
+        }
+
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+    }
+
+    if success || cancelled || exit_message.is_some() {
+        terminate_process_group(&mut child).await;
+    }
+    drop(guard);
+
+    if success {
+        {
+            let mut inner = mgr.inner.lock().await;
+            if let Some(av) = inner.availability.get_mut(model_key) {
+                av.state = AvailabilityState::Available;
+                av.error = None;
+                av.progress = None;
+                av.updated_at = now_iso();
+            }
+        }
+        mgr.logger.event(
+            "info",
+            "model.download.done",
+            &format!("{} is now available locally", model.name),
+            Logger::with_fields(vec![("model", json!(model.name))]),
+        );
+    } else if cancelled {
+        if !mgr.is_shutting_down().await {
+            mgr.set_availability(
+                model_key,
+                AvailabilityState::Missing,
+                Some("download was cancelled".into()),
+            )
+            .await;
+        }
+    } else {
+        let detail = {
+            let r = recent.lock().await;
+            let lines: Vec<&str> = r.iter().map(|s| s.as_str()).collect();
+            if lines.is_empty() {
+                exit_message.unwrap_or_else(|| "unknown preparation error".into())
+            } else {
+                lines.join(" | ")
+            }
+        };
+        mgr.logger.error(
+            "model.download.failed",
+            &format!("Preparation of {} failed: {detail}", model.name),
+            Logger::with_fields(vec![("model", json!(model.name))]),
+        );
+        mgr.set_availability(model_key, AvailabilityState::Failed, Some(detail))
+            .await;
+    }
+    mgr.clear_download_job(model_key).await;
 }

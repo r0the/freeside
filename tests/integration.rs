@@ -24,6 +24,7 @@ struct Options {
     wireguard: Option<Value>,
     drain_wait_seconds: Option<f64>,
     splash_api_key: Option<String>,
+    default_args: Vec<String>,
 }
 
 impl Default for Options {
@@ -38,6 +39,7 @@ impl Default for Options {
             wireguard: None,
             drain_wait_seconds: Some(5.0),
             splash_api_key: None,
+            default_args: Vec::new(),
         }
     }
 }
@@ -59,6 +61,9 @@ impl TestServer {
         });
         if let Some(key) = &opts.splash_api_key {
             splash["apiKey"] = json!(key);
+        }
+        if !opts.default_args.is_empty() {
+            splash["defaultArgs"] = json!(opts.default_args);
         }
         let mut wireguard = opts.wireguard.unwrap_or_else(|| json!({"enabled": false}));
         if wireguard.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
@@ -410,6 +415,25 @@ async fn wireguard_allowlist_allows_listed_source() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
+    let res = srv
+        .client()
+        .post(format!("{wg}/v1/proxy/download"))
+        .header("x-freeside-action", "download")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let status: Value = srv
+        .client()
+        .get(format!("{wg}/status?format=json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["proxy"]["controlEnabled"], false);
 }
 
 #[tokio::test]
@@ -472,4 +496,120 @@ async fn client_auth_headers_are_never_forwarded_without_internal_key() {
     let body: Value = res.json().await.unwrap();
     assert!(body["receivedAuth"].is_null());
     assert!(body["receivedApiKey"].is_null());
+}
+
+#[tokio::test]
+async fn missing_model_returns_fast_and_download_button_prepares_it() {
+    let cache = tempfile::tempdir().unwrap();
+    let opts = Options {
+        default_args: vec![
+            "--fake-cache-dir".into(),
+            cache.path().to_string_lossy().into_owned(),
+            "--fake-download-delay-ms".into(),
+            "1200".into(),
+        ],
+        ..Options::default()
+    };
+    let server = TestServer::start(opts).await;
+
+    // Without the action header, the control route is forbidden.
+    let forbidden = server
+        .client()
+        .post(format!("{}/v1/proxy/download", server.base))
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 403);
+
+    // The first request probes offline, discovers the missing model, and
+    // fails instead of waiting for a Splash download.
+    let started = Instant::now();
+    let response = server
+        .chat(
+            "Model-A",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(response.status(), 503);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "missing model request should fail fast"
+    );
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "model_not_available");
+
+    // Start the background preparation from the status page action.
+    let started_download = server
+        .client()
+        .post(format!("{}/v1/proxy/download", server.base))
+        .header("x-freeside-action", "download")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started_download.status(), 202);
+
+    // A second click is rejected while the process is running.
+    let duplicate = server
+        .client()
+        .post(format!("{}/v1/proxy/download", server.base))
+        .header("x-freeside-action", "download")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), 409);
+
+    let status: Value = server
+        .client()
+        .get(format!("{}/status?format=json", server.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let model = status["proxy"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "Model-A")
+        .unwrap();
+    assert_eq!(model["availability"]["state"], "downloading");
+    assert_eq!(status["proxy"]["controlEnabled"], true);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Value = server
+            .client()
+            .get(format!("{}/status?format=json", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let model = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "Model-A")
+            .unwrap();
+        if model["availability"]["state"] == "available" {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("model was not marked available: {model}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let response = server
+        .chat(
+            "Model-A",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
 }

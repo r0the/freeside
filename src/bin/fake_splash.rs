@@ -27,6 +27,8 @@ struct Args {
     warmup_steps: u64,
     warmup_delay_ms: u64,
     fail_start: bool,
+    offline: bool,
+    cache_dir: Option<std::path::PathBuf>,
     event_log: Option<std::path::PathBuf>,
 }
 
@@ -86,8 +88,18 @@ fn parse_args() -> Args {
         warmup_steps: number("--fake-warmup-steps", 0),
         warmup_delay_ms: number("--fake-warmup-delay-ms", 50),
         fail_start: args.iter().any(|a| a == "--fake-fail-start"),
+        offline: args.iter().any(|a| a == "--offline"),
+        cache_dir: arg_value(&args, "--fake-cache-dir").map(std::path::PathBuf::from),
         event_log,
     }
+}
+
+fn cache_marker(cache_dir: &std::path::Path, model: &str) -> std::path::PathBuf {
+    let safe: String = model
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    cache_dir.join(format!("{safe}.ready"))
 }
 
 fn record(event_log: Option<&std::path::Path>, line: &str) {
@@ -393,6 +405,17 @@ async fn main() {
         process::exit(3);
     }
 
+    if args.offline
+        && let Some(dir) = &args.cache_dir
+        && !cache_marker(dir, &args.model).exists()
+    {
+        eprintln!(
+            "Fake Splash: model {} is not installed locally (HF_HUB_OFFLINE is set)",
+            args.model
+        );
+        process::exit(4);
+    }
+
     tokio::time::sleep(Duration::from_millis(args.start_delay_ms)).await;
 
     if args.warmup_steps > 0 {
@@ -427,6 +450,12 @@ async fn main() {
                 .await;
             }
         }
+    }
+
+    if let Some(dir) = &args.cache_dir {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(cache_marker(dir, &args.model), b"ready\n");
+        println!("Loading · {}", args.model);
     }
 
     let listener = match TcpListener::bind(("127.0.0.1", args.port)).await {

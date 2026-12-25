@@ -170,6 +170,12 @@
   .progress { position: relative; height: 10px; border-radius: 999px; background: var(--code-bg); overflow: hidden; }
   .progress > span { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--accent); transition: width .35s ease; }
   .progress.indeterminate > span { width: 35%; animation: progress-slide 1.2s ease-in-out infinite; }
+  .local-cell { min-width: 160px; }
+  .local-progress { margin-top: 5px; height: 7px; }
+  .local-meta { margin-top: 4px; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .local-actions { margin-top: 6px; }
+  button.small { padding: 2px 8px; font-size: 12px; }
+  button:disabled { opacity: .55; cursor: default; }
   @keyframes progress-slide { from { transform: translateX(-100%); } to { transform: translateX(285%); } }
   @media (prefers-reduced-motion: reduce) {
     .progress > span { transition: none; }
@@ -403,16 +409,66 @@
     </div>`;
   }
 
+  function availabilityLabel(state) {
+    return ({
+      unknown: 'Not checked',
+      available: 'Available',
+      missing: 'Not downloaded',
+      downloading: 'Downloading',
+      finalizing: 'Finalizing',
+      failed: 'Failed',
+    })[state] || state || 'Unknown';
+  }
+
+  function availabilityClass(state) {
+    if (state === 'available') return 'ok';
+    if (state === 'downloading' || state === 'finalizing') return 'warn';
+    if (state === 'failed') return 'err';
+    return '';
+  }
+
+  function renderLocalCell(m, canControl, anyDownloading) {
+    const a = m.availability || { state: 'unknown' };
+    const state = a.state || 'unknown';
+    let html = badge(availabilityLabel(state), availabilityClass(state));
+    const d = a.download;
+    if (d && (state === 'downloading' || state === 'finalizing')) {
+      const pct = Number.isFinite(Number(d.percent)) ? Math.min(100, Math.max(0, Number(d.percent))) : null;
+      const detail = pct === null
+        ? (d.doneBytes != null ? fmtBytes(d.doneBytes) : 'Preparing …')
+        : `${pct.toFixed(0)} %${d.totalBytes ? ` · ${fmtBytes(d.doneBytes)} / ${fmtBytes(d.totalBytes)}` : ''}`;
+      html += `<div class="progress local-progress ${pct === null ? 'indeterminate' : ''}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${pct === null ? '' : ` aria-valuenow="${Math.round(pct)}"`}>
+        <span${pct === null ? '' : ` style="width:${pct}%"`}></span>
+      </div><div class="local-meta">${esc(detail)}${d.bytesPerSecond ? ` · ${esc(fmtBytes(d.bytesPerSecond))}/s` : ''}${d.etaSeconds ? ` · ETA ${esc(fmtDuration(d.etaSeconds * 1000))}` : ''}</div>`;
+    } else if (state === 'finalizing') {
+      html += '<div class="local-meta">Preparing model …</div>';
+    }
+    if (state === 'failed' && a.error) {
+      html += `<div class="local-meta" title="${esc(a.error)}">${esc(String(a.error).slice(0, 80))}</div>`;
+    }
+    if (canControl && m.configured !== false) {
+      if (state === 'downloading' || state === 'finalizing') {
+        html += '<div class="local-actions"><button class="small" disabled>Downloading …</button></div>';
+      } else if (state === 'unknown' || state === 'missing' || state === 'failed') {
+        const label = state === 'failed' ? 'Retry' : (state === 'missing' ? 'Download' : 'Check & prepare');
+        html += `<div class="local-actions"><button class="small" data-download-model="${esc(m.name || m.id)}"${anyDownloading ? ' disabled title="Another download is running"' : ''}>${label}</button></div>`;
+      }
+    }
+    return `<td class="local-cell">${html}</td>`;
+  }
+
   function renderModels(p) {
     const el = $('models-list');
     const models = Array.isArray(p.models) ? p.models : [];
+    const canControl = p.controlEnabled === true;
+    const anyDownloading = models.some((m) => ['downloading', 'finalizing'].includes(m.availability && m.availability.state));
     $('models-count').textContent = `${models.length} models`;
     if (!models.length) {
       el.innerHTML = '<div class="empty">No models configured.</div>';
       return;
     }
     el.innerHTML = `<div class="table-wrap"><table>
-      <thead><tr><th>State</th><th>Name</th><th>Upstream ID</th><th>LoRA adapter</th></tr></thead>
+      <thead><tr><th>State</th><th>Local</th><th>Name</th><th>Upstream ID</th><th>LoRA adapter</th></tr></thead>
       <tbody>${models.map((m) => {
         const badges = [];
         if (m.active) badges.push(badge('Active', 'ok'));
@@ -423,6 +479,7 @@
         const loraName = lora ? (lora.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || lora) : null;
         return `<tr class="${m.current ? 'active-model' : ''}">
           <td>${badge(modelStateLabel(m.state), modelStateClass(m.state))}</td>
+          ${renderLocalCell(m, canControl, anyDownloading)}
           <td class="wrap"><strong>${esc(m.name || m.id)}</strong> ${badges.join(' ')}</td>
           <td class="wrap"><code>${esc(m.id || '–')}</code></td>
           <td class="wrap">${lora ? `<code title="${esc(lora)}">${esc(loraName)}</code>` : '–'}</td>
@@ -790,6 +847,33 @@
     }
   });
 
+  let latestProxy = null;
+  $('models-list').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-download-model]');
+    if (!btn || btn.disabled) return;
+    const model = btn.dataset.downloadModel;
+    const activeOther = latestProxy && latestProxy.model && latestProxy.model !== model && Number(latestProxy.activeRequests) > 0;
+    if (activeOther && !window.confirm(`Preparing ${model} may briefly stop the currently loaded model ${latestProxy.model}. Continue?`)) return;
+    btn.disabled = true;
+    try {
+      const res = await fetch('/v1/proxy/download', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-freeside-action': 'download' },
+        body: JSON.stringify({ model }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
+      const banner = $('banner');
+      banner.textContent = `Preparing ${model} in the background …`;
+      banner.classList.remove('hidden');
+      setTimeout(() => { if (banner.textContent.startsWith('Preparing ')) banner.classList.add('hidden'); }, 5000);
+    } catch (err) {
+      const banner = $('banner');
+      banner.textContent = `Download could not be started: ${err && err.message ? err.message : err}`;
+      banner.classList.remove('hidden');
+    }
+  });
+
   let inFlight = false;
   async function refresh() {
     if (inFlight) return;
@@ -802,6 +886,7 @@
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      latestProxy = data.proxy || null;
       render(data);
       void refreshSplashLog();
     } catch (err) {

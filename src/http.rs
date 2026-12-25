@@ -37,6 +37,7 @@ const HOP_BY_HOP: &[&str] = &[
 pub struct AppState {
     pub manager: Arc<Manager>,
     pub require_allowlist: bool,
+    pub allow_control: bool,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -128,8 +129,10 @@ async fn handle(
         .unwrap_or_default();
     let path = uri.path().to_string();
     let manager = state.manager.clone();
+    let allow_control = state.allow_control;
     match handle_inner(
         manager,
+        allow_control,
         method,
         uri,
         path,
@@ -148,6 +151,7 @@ async fn handle(
 #[allow(clippy::too_many_arguments)]
 async fn handle_inner(
     manager: Arc<Manager>,
+    allow_control: bool,
     method: Method,
     uri: Uri,
     path: String,
@@ -231,7 +235,10 @@ async fn handle_inner(
                 .unwrap());
         }
         let range = normalize_stats_range(query.get("range"));
-        let snap = manager.status_snapshot(&range).await;
+        let mut snap = manager.status_snapshot(&range).await;
+        if let Some(proxy) = snap.get_mut("proxy").and_then(|v| v.as_object_mut()) {
+            proxy.insert("controlEnabled".into(), json!(allow_control));
+        }
         return Ok(json_response(StatusCode::OK, snap));
     }
 
@@ -298,6 +305,48 @@ async fn handle_inner(
             .cloned()
             .unwrap_or(Value::Null);
         return Ok(json_response(StatusCode::OK, entry));
+    }
+
+    if path == "/v1/proxy/download" && method == Method::POST {
+        if !allow_control {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "model downloads can only be started on the local listener",
+            ));
+        }
+        // A custom header cannot be sent by a cross-origin HTML form and
+        // forces a CORS preflight, which this server never allows.
+        let action = headers
+            .get("x-freeside-action")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if action != "download" {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "missing X-Freeside-Action header",
+            ));
+        }
+        let limit = cfg.max_body_bytes.min(1024 * 1024);
+        let body_bytes = read_body(body, limit).await?;
+        let payload: Value = if body_bytes.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(&body_bytes)
+                .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON body"))?
+        };
+        let requested = payload
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.models[cfg.default_model].name.clone());
+        let Some(model_key) = cfg.resolve(&requested) else {
+            return Err(ApiError::model_not_found(&requested));
+        };
+        let result = manager.start_download(model_key).await?;
+        return Ok(json_response(StatusCode::ACCEPTED, result));
     }
 
     if path == "/v1/proxy/switch" && method == Method::POST {
@@ -417,6 +466,10 @@ async fn handle_inner(
                 .unwrap_or(cfg.default_model)
         };
         model_key = current;
+    }
+
+    if let Some(err) = manager.model_unavailable_error(model_key).await {
+        return Err(err);
     }
 
     let streaming = parsed_body
