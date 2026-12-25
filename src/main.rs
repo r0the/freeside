@@ -6,6 +6,7 @@ mod json_stream;
 mod logger;
 mod manager;
 mod shutdown;
+mod splash_output;
 mod stats;
 mod transform;
 

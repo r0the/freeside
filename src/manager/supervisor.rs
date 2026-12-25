@@ -1,10 +1,9 @@
 use super::Manager;
-use super::state::{
-    ModelHistoryEntry, ServeFailure, Serving, SplashLogLine, line_indicates_missing_model,
-};
+use super::state::{ModelHistoryEntry, ServeFailure, Serving, SplashLogLine};
 use super::status::observe_splash_line;
 use crate::config::is_valid_splash_alias_name;
 use crate::logger::Logger;
+use crate::splash_output::{self, OutputDiagnosticsHandle, line_indicates_missing_model};
 use crate::stats::now_iso;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -187,7 +186,8 @@ impl Manager {
                 Err(e) => {
                     let msg = format!("Splash could not be started: {e}");
                     let elapsed = started.elapsed().as_millis() as u64;
-                    let missing = inner.mark_start_failed(model_key, &msg, elapsed, &started_at);
+                    let missing =
+                        inner.mark_start_failed(model_key, &msg, elapsed, &started_at, false);
                     drop(inner);
                     drop(child_guard);
                     self.log_start_failure(model_key, &msg, elapsed, missing);
@@ -216,19 +216,38 @@ impl Manager {
                 ("upstreamModel", json!(model.id)),
             ]),
         );
+        let diagnostics =
+            splash_output::new_diagnostics_handle(format!("start:{}", model.name), Instant::now());
+        let record_dirs = splash_output::serve_record_runtime_dirs(&self.cfg.splash.command);
         if let Some(stdout) = stdout_pipe.take() {
-            self.spawn_log_reader(stdout, false);
+            self.spawn_log_reader(stdout, false, diagnostics.clone());
         }
         if let Some(stderr) = stderr_pipe.take() {
-            self.spawn_log_reader(stderr, true);
+            self.spawn_log_reader(stderr, true, diagnostics.clone());
         }
 
         let deadline = Instant::now() + Duration::from_millis(self.cfg.splash.start_timeout_ms);
-        let ready_url = format!("http://127.0.0.1:{}/ready", self.cfg.splash.port);
         let mut shutdown_rx = self.subscribe_shutdown();
+        let mut structured_missing = false;
         loop {
             if self.shutdown_phase().is_shutting_down() {
                 return Err(self.abort_start_for_shutdown().await);
+            }
+            let serve_record = pid.and_then(|pid| {
+                splash_output::read_serve_record_in_dirs(&record_dirs, self.cfg.splash.port, pid)
+            });
+            if let Some(record) = &serve_record {
+                splash_output::record_structured_signal(&diagnostics);
+                if record.is_missing_model() {
+                    structured_missing = true;
+                }
+                let events = record.events(Some(&model.name));
+                if !events.is_empty() {
+                    let mut inner = self.inner.lock().await;
+                    for event in &events {
+                        super::status::apply_splash_event(&mut inner, event);
+                    }
+                }
             }
             // Check child process status
             {
@@ -237,18 +256,34 @@ impl Manager {
                     match c.try_wait() {
                         Ok(Some(status)) => {
                             drop(guard);
+                            // The server may write its final failure record just
+                            // before exiting; re-read it now that the child is gone.
+                            let exit_record = pid.and_then(|pid| {
+                                splash_output::read_serve_record_in_dirs(
+                                    &record_dirs,
+                                    self.cfg.splash.port,
+                                    pid,
+                                )
+                            });
+                            if exit_record
+                                .as_ref()
+                                .is_some_and(|record| record.is_missing_model())
+                            {
+                                structured_missing = true;
+                            }
                             // Give the stderr reader a moment to deliver the
                             // final error line before classifying the failure.
                             for _ in 0..10 {
                                 let saw_missing = {
                                     let inner = self.inner.lock().await;
-                                    inner
-                                        .splash_log
-                                        .lines
-                                        .iter()
-                                        .rev()
-                                        .take(80)
-                                        .any(|l| line_indicates_missing_model(&l.line))
+                                    structured_missing
+                                        || inner
+                                            .splash_log
+                                            .lines
+                                            .iter()
+                                            .rev()
+                                            .take(80)
+                                            .any(|l| line_indicates_missing_model(&l.line))
                                 };
                                 if saw_missing {
                                     break;
@@ -256,16 +291,29 @@ impl Manager {
                                 tokio::time::sleep(Duration::from_millis(15)).await;
                             }
                             let tail = self.splash_log_tail(6).await;
-                            let msg = if tail.is_empty() {
+                            let mut msg = if tail.is_empty() {
                                 format!("Splash exited during startup ({status})")
                             } else {
                                 format!(
                                     "Splash exited during startup ({status}) | last output: {tail}"
                                 )
                             };
+                            if let Some(failure) = exit_record
+                                .as_ref()
+                                .and_then(|record| record.failure_summary())
+                            {
+                                msg = format!("{msg} | serve record failure: {failure}");
+                            }
                             self.stop_current().await;
-                            self.mark_start_failed(model_key, &msg, started, &started_at)
-                                .await;
+                            self.mark_start_failed(
+                                model_key,
+                                &msg,
+                                started,
+                                &started_at,
+                                structured_missing,
+                                &diagnostics,
+                            )
+                            .await;
                             return Err(StartFailure::Message(msg));
                         }
                         Ok(None) => {}
@@ -273,16 +321,30 @@ impl Manager {
                             drop(guard);
                             let msg = format!("Could not read Splash process status: {e}");
                             self.stop_current().await;
-                            self.mark_start_failed(model_key, &msg, started, &started_at)
-                                .await;
+                            self.mark_start_failed(
+                                model_key,
+                                &msg,
+                                started,
+                                &started_at,
+                                structured_missing,
+                                &diagnostics,
+                            )
+                            .await;
                             return Err(StartFailure::Message(msg));
                         }
                     }
                 } else {
                     drop(guard);
                     let msg = "Splash process is not running".to_string();
-                    self.mark_start_failed(model_key, &msg, started, &started_at)
-                        .await;
+                    self.mark_start_failed(
+                        model_key,
+                        &msg,
+                        started,
+                        &started_at,
+                        structured_missing,
+                        &diagnostics,
+                    )
+                    .await;
                     return Err(StartFailure::Message(msg));
                 }
             }
@@ -290,19 +352,15 @@ impl Manager {
             if self.shutdown_phase().is_shutting_down() {
                 return Err(self.abort_start_for_shutdown().await);
             }
-            let ready_result = tokio::select! {
-                res = self
-                    .client
-                    .get(&ready_url)
-                    .timeout(Duration::from_millis(500))
-                    .send() => res,
+            let ready_ok = tokio::select! {
+                ready = self.probe_ready_status(self.cfg.splash.port, 500) => ready,
                 _ = crate::shutdown::wait_for_shutdown(&mut shutdown_rx) => {
                     return Err(self.abort_start_for_shutdown().await);
                 }
             };
-            match ready_result {
-                Ok(r) if r.status().is_success() => break,
-                _ => {}
+            if ready_ok {
+                splash_output::record_structured_signal(&diagnostics);
+                break;
             }
             if Instant::now() >= deadline {
                 let tail = self.splash_log_tail(6).await;
@@ -310,16 +368,30 @@ impl Manager {
                     "Splash did not become ready in time ({} min)",
                     self.cfg.splash.start_timeout_ms / 60_000
                 );
-                let msg = if tail.is_empty() {
+                let mut msg = if tail.is_empty() {
                     base
                 } else {
                     format!("{base} | last output: {tail}")
                 };
+                if let Some(failure) = serve_record
+                    .as_ref()
+                    .and_then(|record| record.failure_summary())
+                {
+                    msg = format!("{msg} | serve record failure: {failure}");
+                }
                 self.stop_current().await;
-                self.mark_start_failed(model_key, &msg, started, &started_at)
-                    .await;
+                self.mark_start_failed(
+                    model_key,
+                    &msg,
+                    started,
+                    &started_at,
+                    structured_missing,
+                    &diagnostics,
+                )
+                .await;
                 return Err(StartFailure::Message(msg));
             }
+            self.check_output_progress(&diagnostics);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(150)) => {}
                 _ = crate::shutdown::wait_for_shutdown(&mut shutdown_rx) => {
@@ -335,8 +407,15 @@ impl Manager {
         let Some(pid) = pid else {
             let msg = "Splash process has no PID".to_string();
             self.stop_current().await;
-            self.mark_start_failed(model_key, &msg, started, &started_at)
-                .await;
+            self.mark_start_failed(
+                model_key,
+                &msg,
+                started,
+                &started_at,
+                structured_missing,
+                &diagnostics,
+            )
+            .await;
             return Err(StartFailure::Message(msg));
         };
         {
@@ -345,8 +424,15 @@ impl Manager {
                 drop(inner);
                 let msg = "Splash process could not transition to ready".to_string();
                 self.stop_current().await;
-                self.mark_start_failed(model_key, &msg, started, &started_at)
-                    .await;
+                self.mark_start_failed(
+                    model_key,
+                    &msg,
+                    started,
+                    &started_at,
+                    structured_missing,
+                    &diagnostics,
+                )
+                .await;
                 return Err(StartFailure::Message(msg));
             };
             inner.model_history.push_back(ModelHistoryEntry {
@@ -479,11 +565,14 @@ impl Manager {
         message: &str,
         started: Instant,
         started_at: &str,
+        structured_missing: bool,
+        diagnostics: &OutputDiagnosticsHandle,
     ) {
+        self.finish_output_phase(diagnostics);
         let elapsed = started.elapsed().as_millis() as u64;
         let missing = {
             let mut inner = self.inner.lock().await;
-            inner.mark_start_failed(model_key, message, elapsed, started_at)
+            inner.mark_start_failed(model_key, message, elapsed, started_at, structured_missing)
         };
         self.log_start_failure(model_key, message, elapsed, missing);
     }
@@ -516,8 +605,12 @@ impl Manager {
         }
     }
 
-    fn spawn_log_reader<R>(self: &Arc<Self>, stream: R, is_stderr: bool)
-    where
+    fn spawn_log_reader<R>(
+        self: &Arc<Self>,
+        stream: R,
+        is_stderr: bool,
+        diagnostics: OutputDiagnosticsHandle,
+    ) where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
         let mgr = self.clone();
@@ -528,6 +621,9 @@ impl Manager {
                 if cleaned.trim().is_empty() {
                     continue;
                 }
+                let (_classification, warning) =
+                    splash_output::observe_output(&diagnostics, &cleaned, Instant::now());
+                mgr.log_output_warning(warning);
                 let mut inner = mgr.inner.lock().await;
                 inner.splash_log.seq += 1;
                 let seq = inner.splash_log.seq;

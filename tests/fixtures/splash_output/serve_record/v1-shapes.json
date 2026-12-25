@@ -1,0 +1,81 @@
+{
+  "fixtureVersion": 1,
+  "name": "v1-splash-1.9-serve-record",
+  "description": "Splash 1.9 serve-<port>.json record shapes and failure kinds.",
+  "cases": [
+    {
+      "input": {"pid": 1234, "phase": "starting"},
+      "expected": {"phase": "starting", "events": []}
+    },
+    {
+      "input": {"pid": 1234, "phase": "loading"},
+      "expected": {"phase": "loading", "events": [{"event": "loading", "model": null}]}
+    },
+    {
+      "input": {
+        "pid": 1234,
+        "phase": "warming",
+        "warmup": {"steps_done": 3, "steps": 10}
+      },
+      "expected": {
+        "phase": "warming",
+        "events": [{"event": "warming_up", "step": 3, "total": 10}]
+      }
+    },
+    {
+      "input": {"pid": 1234, "phase": "ready"},
+      "expected": {"phase": "ready", "events": [{"event": "ready"}], "ready": true}
+    },
+    {
+      "input": {"pid": 1234, "phase": "recovering"},
+      "expected": {"phase": "recovering", "events": []}
+    },
+    {
+      "input": {
+        "pid": 1234,
+        "phase": "failed",
+        "failure": {"kind": "install", "message": "model download or verification failed"}
+      },
+      "expected": {
+        "phase": "failed",
+        "missingModel": true,
+        "events": [{"event": "missing_model"}]
+      }
+    },
+    {
+      "input": {
+        "pid": 1234,
+        "phase": "failed",
+        "failure": {"kind": "model", "message": "model weights unavailable"}
+      },
+      "expected": {
+        "phase": "failed",
+        "missingModel": true,
+        "events": [{"event": "missing_model"}]
+      }
+    },
+    {
+      "input": {
+        "pid": 1234,
+        "phase": "failed",
+        "failure": {
+          "kind": "memory_budget",
+          "message": "insufficient memory",
+          "bound": "device_memory",
+          "required_bytes": 100000000000,
+          "budget_bytes": 64000000000,
+          "plan_context_tokens": 8192
+        }
+      },
+      "expected": {
+        "phase": "failed",
+        "missingModel": false,
+        "events": []
+      }
+    },
+    {
+      "input": {"pid": 9999, "phase": "ready"},
+      "stalePid": true
+    }
+  ]
+}

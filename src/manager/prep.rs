@@ -1,14 +1,17 @@
 use super::Manager;
-use super::state::{Local, PrepMode, line_indicates_missing_model};
+use super::state::{Local, PrepMode};
 use super::supervisor::terminate_process_group;
 use crate::logger::Logger;
 use crate::shutdown::wait_for_shutdown;
+use crate::splash_output::{
+    self, OutputDiagnosticsHandle, StructuredStatus, line_indicates_missing_model,
+};
 use serde_json::{Map, json};
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, oneshot};
@@ -67,10 +70,12 @@ fn attach_prep_readers(
     child: &mut Child,
     model_key: usize,
     recent: &Arc<Mutex<VecDeque<String>>>,
+    diagnostics: &OutputDiagnosticsHandle,
 ) {
     if let Some(stdout) = child.stdout.take() {
         let mgr2 = mgr.clone();
         let recent2 = recent.clone();
+        let diagnostics2 = diagnostics.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -85,7 +90,8 @@ fn attach_prep_readers(
                     }
                     r.push_back(cleaned.clone());
                 }
-                mgr2.observe_download_line(model_key, &cleaned).await;
+                mgr2.observe_download_line(model_key, &cleaned, &diagnostics2)
+                    .await;
                 mgr2.logger
                     .event("info", "model.download.output", &cleaned, Map::new());
             }
@@ -94,6 +100,7 @@ fn attach_prep_readers(
     if let Some(stderr) = child.stderr.take() {
         let mgr2 = mgr.clone();
         let recent2 = recent.clone();
+        let diagnostics2 = diagnostics.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -108,11 +115,34 @@ fn attach_prep_readers(
                     }
                     r.push_back(cleaned.clone());
                 }
-                mgr2.observe_download_line(model_key, &cleaned).await;
+                mgr2.observe_download_line(model_key, &cleaned, &diagnostics2)
+                    .await;
                 mgr2.logger
                     .event("info", "model.download.stderr", &cleaned, Map::new());
             }
         });
+    }
+}
+
+async fn apply_structured_status(
+    mgr: &Manager,
+    model_key: usize,
+    status: &StructuredStatus,
+    diagnostics: &OutputDiagnosticsHandle,
+) -> bool {
+    if status.has_signal() {
+        splash_output::record_structured_signal(diagnostics);
+    }
+    for event in &status.events {
+        mgr.apply_prep_event(model_key, event).await;
+    }
+    status.ready == Some(true)
+}
+
+fn serve_record_missing_exit_message(record: &splash_output::ServeRecord) -> String {
+    match record.failure_summary() {
+        Some(failure) => format!("Splash reported the model as missing locally: {failure}"),
+        None => "Splash reported the model as missing locally".into(),
     }
 }
 
@@ -135,6 +165,10 @@ pub(super) async fn run_prep_process(
         .await;
         return;
     };
+    let diagnostics =
+        splash_output::new_diagnostics_handle(format!("prep:{}", model.name), Instant::now());
+    let record_dirs = splash_output::serve_record_runtime_dirs(&mgr.cfg.splash.command);
+
     if check_first {
         if cancel_rx.try_recv().is_ok() || mgr.shutdown_phase().is_shutting_down() {
             mgr.finish_prep_job(model_key, None).await;
@@ -158,7 +192,8 @@ pub(super) async fn run_prep_process(
                 }
             }
         };
-        if let Some(pid) = child.id() {
+        let prep_pid = child.id();
+        if let Some(pid) = prep_pid {
             mgr.prep_pid.store(pid as i32, Ordering::Release);
         }
         mgr.logger.event(
@@ -167,14 +202,33 @@ pub(super) async fn run_prep_process(
             &format!("Checking whether {} is available locally", model.name),
             Logger::with_fields(vec![("model", json!(model.name))]),
         );
+        splash_output::begin_output_phase(&diagnostics, "check", Instant::now());
         let recent: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-        attach_prep_readers(&mgr, &mut child, model_key, &recent);
+        attach_prep_readers(&mgr, &mut child, model_key, &recent, &diagnostics);
         let mut found = false;
         let mut cancelled = false;
+        let mut structured_missing = false;
         loop {
             if mgr.shutdown_phase().is_shutting_down() || cancel_rx.try_recv().is_ok() {
                 cancelled = true;
                 break;
+            }
+            if let Some(pid) = prep_pid
+                && let Some(record) =
+                    splash_output::read_serve_record_in_dirs(&record_dirs, prep_port, pid)
+            {
+                splash_output::record_structured_signal(&diagnostics);
+                if record.is_missing_model() {
+                    structured_missing = true;
+                    break;
+                }
+                for event in record.events(Some(&model.name)) {
+                    mgr.apply_prep_event(model_key, &event).await;
+                }
+                if record.is_ready() {
+                    found = true;
+                    break;
+                }
             }
             let loading = {
                 let inner = mgr.inner.lock().await;
@@ -189,13 +243,8 @@ pub(super) async fn run_prep_process(
                 Ok(None) => {}
                 Err(_) => break,
             }
-            let check_ready_url = format!("http://127.0.0.1:{prep_port}/ready");
             let ready_ok = tokio::select! {
-                res = mgr
-                    .client
-                    .get(&check_ready_url)
-                    .timeout(Duration::from_millis(100))
-                    .send() => matches!(res, Ok(r) if r.status().is_success()),
+                ready = mgr.probe_ready_status(prep_port, 100) => ready,
                 _ = &mut cancel_rx => {
                     cancelled = true;
                     false
@@ -209,9 +258,36 @@ pub(super) async fn run_prep_process(
                 break;
             }
             if ready_ok {
+                splash_output::record_structured_signal(&diagnostics);
                 found = true;
                 break;
             }
+            let status = tokio::select! {
+                status = mgr.probe_structured_status(prep_port, 100) => status,
+                _ = &mut cancel_rx => {
+                    cancelled = true;
+                    None
+                }
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    cancelled = true;
+                    None
+                }
+            };
+            if cancelled {
+                break;
+            }
+            if let Some(status) = status {
+                let ready = apply_structured_status(&mgr, model_key, &status, &diagnostics).await;
+                if status.missing_model {
+                    structured_missing = true;
+                    break;
+                }
+                if ready {
+                    found = true;
+                    break;
+                }
+            }
+            mgr.check_output_progress(&diagnostics);
             tokio::select! {
                 _ = &mut cancel_rx => {
                     cancelled = true;
@@ -226,6 +302,9 @@ pub(super) async fn run_prep_process(
         }
         terminate_process_group(&mut child).await;
         mgr.prep_pid.store(0, Ordering::Release);
+        if !cancelled {
+            mgr.finish_output_phase(&diagnostics);
+        }
         if found
             && (cancel_rx.try_recv().is_ok()
                 || mgr.shutdown_phase().is_shutting_down()
@@ -256,7 +335,11 @@ pub(super) async fn run_prep_process(
             mgr.finish_prep_job(model_key, local).await;
             return;
         }
-        let missing = {
+        let record_missing = prep_pid.is_some_and(|pid| {
+            splash_output::read_serve_record_in_dirs(&record_dirs, prep_port, pid)
+                .is_some_and(|record| record.is_missing_model())
+        });
+        let missing = structured_missing || record_missing || {
             let r = recent.lock().await;
             r.iter().any(|l| line_indicates_missing_model(l))
         };
@@ -360,19 +443,34 @@ pub(super) async fn run_prep_process(
         ]),
     );
 
+    splash_output::begin_output_phase(&diagnostics, "download", Instant::now());
     let recent: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    attach_prep_readers(&mgr, &mut child, model_key, &recent);
+    attach_prep_readers(&mgr, &mut child, model_key, &recent, &diagnostics);
 
-    let ready_url = format!("http://127.0.0.1:{prep_port}/ready");
     let mut guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
     let mut success = false;
     let mut cancelled = false;
     let mut exit_message: Option<String> = None;
+    let mut structured_missing = false;
 
     loop {
         if mgr.shutdown_phase().is_shutting_down() || cancel_rx.try_recv().is_ok() {
             cancelled = true;
             break;
+        }
+        if let Some(pid) = prep_pid
+            && let Some(record) =
+                splash_output::read_serve_record_in_dirs(&record_dirs, prep_port, pid)
+        {
+            splash_output::record_structured_signal(&diagnostics);
+            if record.is_missing_model() {
+                structured_missing = true;
+                exit_message = Some(serve_record_missing_exit_message(&record));
+                break;
+            }
+            for event in record.events(Some(&model.name)) {
+                mgr.apply_prep_event(model_key, &event).await;
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -432,6 +530,35 @@ pub(super) async fn run_prep_process(
                     }
                 }
             } else {
+                let status = tokio::select! {
+                    status = mgr.probe_structured_status(prep_port, 100) => status,
+                    _ = &mut cancel_rx => {
+                        cancelled = true;
+                        None
+                    }
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        cancelled = true;
+                        None
+                    }
+                };
+                if cancelled {
+                    break;
+                }
+                if let Some(status) = status {
+                    let ready =
+                        apply_structured_status(&mgr, model_key, &status, &diagnostics).await;
+                    if status.missing_model {
+                        structured_missing = true;
+                        exit_message = Some("Splash reported the model as missing locally".into());
+                        break;
+                    }
+                    if ready {
+                        // The Ready event already marks loading_started; loop
+                        // back into the finalization branch before accepting.
+                        continue;
+                    }
+                }
+                mgr.check_output_progress(&diagnostics);
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         cancelled = true;
@@ -447,12 +574,8 @@ pub(super) async fn run_prep_process(
             }
         }
 
-        let ready_ok = tokio::select! {
-            res = mgr
-                .client
-                .get(&ready_url)
-                .timeout(Duration::from_millis(400))
-                .send() => matches!(res, Ok(r) if r.status().is_success()),
+        let mut ready_ok = tokio::select! {
+            ready = mgr.probe_ready_status(prep_port, 400) => ready,
             _ = &mut cancel_rx => {
                 cancelled = true;
                 false
@@ -465,7 +588,36 @@ pub(super) async fn run_prep_process(
         if cancelled {
             break;
         }
+        if !ready_ok {
+            let status = tokio::select! {
+                status = mgr.probe_structured_status(prep_port, 150) => status,
+                _ = &mut cancel_rx => {
+                    cancelled = true;
+                    None
+                }
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    cancelled = true;
+                    None
+                }
+            };
+            if cancelled {
+                break;
+            }
+            if let Some(status) = status {
+                let status_ready =
+                    apply_structured_status(&mgr, model_key, &status, &diagnostics).await;
+                if status.missing_model {
+                    structured_missing = true;
+                    exit_message = Some("Splash reported the model as missing locally".into());
+                    break;
+                }
+                if status_ready {
+                    ready_ok = true;
+                }
+            }
+        }
         if ready_ok {
+            splash_output::record_structured_signal(&diagnostics);
             if guard.is_none() {
                 let op_guard = tokio::select! {
                     guard = mgr.operation_lock.clone().lock_owned() => guard,
@@ -492,6 +644,7 @@ pub(super) async fn run_prep_process(
             break;
         }
 
+        mgr.check_output_progress(&diagnostics);
         tokio::select! {
             _ = &mut cancel_rx => {
                 cancelled = true;
@@ -508,6 +661,9 @@ pub(super) async fn run_prep_process(
     if success || cancelled || exit_message.is_some() {
         terminate_process_group(&mut child).await;
         mgr.prep_pid.store(0, Ordering::Release);
+    }
+    if !cancelled {
+        mgr.finish_output_phase(&diagnostics);
     }
     drop(guard);
 
@@ -527,13 +683,26 @@ pub(super) async fn run_prep_process(
         };
         mgr.finish_prep_job(model_key, local).await;
     } else {
-        let detail = {
-            let r = recent.lock().await;
-            let lines: Vec<&str> = r.iter().map(|s| s.as_str()).collect();
-            if lines.is_empty() {
-                exit_message.unwrap_or_else(|| "unknown preparation error".into())
+        let record_failure = prep_pid.and_then(|pid| {
+            splash_output::read_serve_record_in_dirs(&record_dirs, prep_port, pid)
+                .and_then(|record| record.failure_summary())
+        });
+        let detail = if structured_missing {
+            exit_message.unwrap_or_else(|| "Splash reported the model as missing locally".into())
+        } else {
+            let recent_detail = {
+                let r = recent.lock().await;
+                let lines: Vec<&str> = r.iter().map(|s| s.as_str()).collect();
+                if lines.is_empty() {
+                    exit_message.unwrap_or_else(|| "unknown preparation error".into())
+                } else {
+                    lines.join(" | ")
+                }
+            };
+            if let Some(failure) = record_failure {
+                format!("{recent_detail} | serve record failure: {failure}")
             } else {
-                lines.join(" | ")
+                recent_detail
             }
         };
         mgr.logger.error(

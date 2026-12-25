@@ -4,6 +4,9 @@ use super::state::{DownloadProgress, Local, PrepJob, PrepMode, PrepStage, Router
 use crate::error::ApiError;
 use crate::logger::Logger;
 use crate::shutdown::wait_for_shutdown;
+use crate::splash_output::{
+    self, OutputDiagnosticsHandle, OutputWarning, SplashEvent, SplashLine, StructuredStatus,
+};
 use crate::stats::now_iso;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -385,79 +388,164 @@ impl Manager {
         true
     }
 
-    pub(super) async fn observe_download_line(&self, model_key: usize, line: &str) {
-        let line = strip_splash_timestamp(line.trim());
-        let parsed = parse_download_line(line);
-        let lower = line.to_lowercase();
-        let starts_loading = lower.starts_with("loading")
-            || lower.starts_with("warming up")
-            || lower.starts_with("ready");
-        if parsed.is_none() && !starts_loading {
+    pub(super) async fn observe_download_line(
+        &self,
+        model_key: usize,
+        line: &str,
+        diagnostics: &OutputDiagnosticsHandle,
+    ) {
+        let (classification, warning) =
+            splash_output::observe_output(diagnostics, line, Instant::now());
+        self.log_output_warning(warning);
+        let SplashLine::Event(event) = classification else {
             return;
-        }
-        let mut guard = self.inner.lock().await;
-        let inner = &mut *guard;
-        let (parsed_percent, updated_at) = {
-            let RouterState { prep, models, .. } = inner;
-            let Some(job) = prep.as_mut().filter(|j| j.model == model_key) else {
-                return;
-            };
-            if !matches!(
-                job.stage,
-                PrepStage::Checking | PrepStage::Downloading | PrepStage::Finalizing
-            ) {
-                return;
-            }
-            if starts_loading {
+        };
+        self.apply_prep_event(model_key, &event).await;
+    }
+
+    pub(super) async fn apply_prep_event(&self, model_key: usize, event: &SplashEvent) {
+        match event {
+            SplashEvent::Loading { .. } | SplashEvent::WarmingUp { .. } | SplashEvent::Ready => {
+                let mut guard = self.inner.lock().await;
+                let RouterState { prep, models, .. } = &mut *guard;
+                let Some(job) = prep.as_mut().filter(|j| j.model == model_key) else {
+                    return;
+                };
+                if !matches!(
+                    job.stage,
+                    PrepStage::Checking | PrepStage::Downloading | PrepStage::Finalizing
+                ) {
+                    return;
+                }
                 job.loading_started = true;
                 if let Some(slot) = models.get_mut(model_key) {
                     slot.updated_at = now_iso();
                 }
             }
-            let Some(parsed) = parsed.as_ref() else {
-                return;
-            };
-            let now = Instant::now();
-            let prev = job.progress.get_or_insert_with(DownloadProgress::initial);
-            let elapsed = now.duration_since(prev.updated_instant).as_secs_f64();
-            let delta = parsed.done_bytes - prev.done_bytes;
-            if delta > 0.0 && elapsed >= 0.05 {
-                let rate = delta / elapsed;
-                prev.bytes_per_second = Some(rate);
-                prev.eta_seconds = (parsed.total_bytes > parsed.done_bytes && rate > 0.0)
-                    .then(|| (parsed.total_bytes - parsed.done_bytes) / rate);
+            SplashEvent::DownloadProgress {
+                repo,
+                done_bytes,
+                total_bytes,
+                percent,
+            } => {
+                let done_bytes = *done_bytes;
+                let total_bytes = *total_bytes;
+                let percent = *percent;
+                let mut guard = self.inner.lock().await;
+                let inner = &mut *guard;
+                let (parsed_percent, updated_at) = {
+                    let RouterState { prep, models, .. } = inner;
+                    let Some(job) = prep.as_mut().filter(|j| j.model == model_key) else {
+                        return;
+                    };
+                    if !matches!(
+                        job.stage,
+                        PrepStage::Checking | PrepStage::Downloading | PrepStage::Finalizing
+                    ) {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let prev = job.progress.get_or_insert_with(DownloadProgress::initial);
+                    let elapsed = now.duration_since(prev.updated_instant).as_secs_f64();
+                    let delta = done_bytes - prev.done_bytes;
+                    if delta > 0.0 && elapsed >= 0.05 {
+                        let rate = delta / elapsed;
+                        prev.bytes_per_second = Some(rate);
+                        prev.eta_seconds = (total_bytes > done_bytes && rate > 0.0)
+                            .then(|| (total_bytes - done_bytes) / rate);
+                    }
+                    prev.done_bytes = done_bytes;
+                    prev.total_bytes = Some(total_bytes);
+                    prev.percent = Some(percent.unwrap_or_else(|| {
+                        if total_bytes > 0.0 {
+                            (done_bytes / total_bytes * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        }
+                    }));
+                    prev.updated_at = now_iso();
+                    prev.updated_instant = now;
+                    if let Some(slot) = models.get_mut(model_key) {
+                        slot.updated_at = now_iso();
+                    }
+                    (prev.percent, prev.updated_at.clone())
+                };
+                // Keep the legacy top-level download list in sync as well.
+                inner.downloads.insert(
+                    repo.clone(),
+                    json!({
+                        "repo": repo,
+                        "state": if parsed_percent.unwrap_or(0.0) >= 100.0 { "done" } else { "downloading" },
+                        "doneBytes": done_bytes.round(),
+                        "totalBytes": total_bytes.round(),
+                        "percent": parsed_percent,
+                        "updatedAt": updated_at,
+                    }),
+                );
             }
-            prev.done_bytes = parsed.done_bytes;
-            prev.total_bytes = Some(parsed.total_bytes);
-            prev.percent = Some(parsed.percent.unwrap_or_else(|| {
-                if parsed.total_bytes > 0.0 {
-                    (parsed.done_bytes / parsed.total_bytes * 100.0).clamp(0.0, 100.0)
-                } else {
-                    0.0
-                }
-            }));
-            prev.updated_at = now_iso();
-            prev.updated_instant = now;
-            if let Some(slot) = models.get_mut(model_key) {
-                slot.updated_at = now_iso();
-            }
-            (prev.percent, prev.updated_at.clone())
-        };
-        let Some(parsed) = parsed else {
-            return;
-        };
-        // Keep the legacy top-level download list in sync as well.
-        inner.downloads.insert(
-            parsed.repo.clone(),
-            json!({
-                "repo": parsed.repo,
-                "state": if parsed_percent.unwrap_or(0.0) >= 100.0 { "done" } else { "downloading" },
-                "doneBytes": parsed.done_bytes.round(),
-                "totalBytes": parsed.total_bytes.round(),
-                "percent": parsed_percent,
-                "updatedAt": updated_at,
-            }),
+            SplashEvent::MissingModel => {}
+        }
+    }
+
+    pub(super) fn log_output_warning(&self, warning: Option<OutputWarning>) {
+        if let Some(warning) = warning {
+            self.logger
+                .warn(warning.event, &warning.message, warning.fields);
+        }
+    }
+
+    pub(super) fn check_output_progress(&self, diagnostics: &OutputDiagnosticsHandle) {
+        let warning = splash_output::check_no_markers(
+            diagnostics,
+            Instant::now(),
+            splash_output::NO_MARKER_GRACE,
         );
+        self.log_output_warning(warning);
+    }
+
+    pub(super) fn finish_output_phase(&self, diagnostics: &OutputDiagnosticsHandle) {
+        let warning = splash_output::finish_output_phase(diagnostics, Instant::now());
+        self.log_output_warning(warning);
+    }
+
+    pub(super) async fn probe_ready_status(&self, port: u16, timeout_ms: u64) -> bool {
+        let url = format!("http://127.0.0.1:{port}/ready");
+        let Ok(resp) = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        match resp.json::<Value>().await {
+            Ok(value) => splash_output::parse_ready_response(&value).unwrap_or(true),
+            Err(_) => true,
+        }
+    }
+
+    pub(super) async fn probe_structured_status(
+        &self,
+        port: u16,
+        timeout_ms: u64,
+    ) -> Option<StructuredStatus> {
+        let url = format!("http://127.0.0.1:{port}/status");
+        let resp = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let value: Value = resp.json().await.ok()?;
+        splash_output::parse_status_response(&value)
     }
 
     pub(super) async fn stop_serving_for_download(&self) {
@@ -489,84 +577,5 @@ impl Manager {
         if self.child.lock().await.is_some() {
             self.stop_current().await;
         }
-    }
-}
-
-pub(super) struct ParsedDownload {
-    pub(super) repo: String,
-    pub(super) done_bytes: f64,
-    pub(super) total_bytes: f64,
-    pub(super) percent: Option<f64>,
-}
-
-/// Splash prefixes its status lines (`Loading · …`, `Warming up · …`,
-/// `Ready · …`) with a local `HH:MM:SS ` timestamp.
-pub(super) fn strip_splash_timestamp(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    if bytes.len() >= 9
-        && bytes[0..2].iter().all(|b| b.is_ascii_digit())
-        && bytes[2] == b':'
-        && bytes[3..5].iter().all(|b| b.is_ascii_digit())
-        && bytes[5] == b':'
-        && bytes[6..8].iter().all(|b| b.is_ascii_digit())
-        && bytes[8] == b' '
-    {
-        &line[9..]
-    } else {
-        line
-    }
-}
-
-pub(super) fn parse_download_line(line: &str) -> Option<ParsedDownload> {
-    // "Downloading repo: 0.50 of 2.00 GB (25%)"
-    let rest = line.strip_prefix("Downloading ")?;
-    let (repo, tail) = rest.split_once(": ")?;
-    let nums: Vec<&str> = tail
-        .split_whitespace()
-        .filter(|s| s.chars().all(|c| c.is_ascii_digit() || c == '.'))
-        .collect();
-    if nums.len() < 2 {
-        return None;
-    }
-    let done = nums[0].parse::<f64>().ok()?;
-    let total = nums[1].parse::<f64>().ok()?;
-    let percent = tail
-        .rfind('(')
-        .and_then(|i| tail[i + 1..].split('%').next())
-        .and_then(|s| s.parse::<f64>().ok());
-    Some(ParsedDownload {
-        repo: repo.to_string(),
-        done_bytes: (done * 1e9).round(),
-        total_bytes: (total * 1e9).round(),
-        percent,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strips_splash_status_timestamps() {
-        assert_eq!(
-            strip_splash_timestamp("12:34:56 Loading · owner/model"),
-            "Loading · owner/model"
-        );
-        assert_eq!(
-            strip_splash_timestamp("Loading · owner/model"),
-            "Loading · owner/model"
-        );
-        assert_eq!(strip_splash_timestamp("äöü Loading"), "äöü Loading");
-        assert_eq!(strip_splash_timestamp("1:34:56 Loading"), "1:34:56 Loading");
-    }
-
-    #[test]
-    fn parses_download_progress_lines() {
-        let parsed = parse_download_line("Downloading owner/model: 0.50 of 2.00 GB (25%)").unwrap();
-        assert_eq!(parsed.repo, "owner/model");
-        assert_eq!(parsed.done_bytes, 500_000_000.0);
-        assert_eq!(parsed.total_bytes, 2_000_000_000.0);
-        assert_eq!(parsed.percent, Some(25.0));
-        assert!(parse_download_line("12:34:56 Downloading owner/model: 0.50 of 2.00 GB").is_none());
     }
 }

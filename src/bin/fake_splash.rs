@@ -29,6 +29,11 @@ struct Args {
     warmup_delay_ms: u64,
     fail_start: bool,
     offline: bool,
+    json_events: bool,
+    unrecognized_startup: bool,
+    serve_record: bool,
+    serve_record_stale_pid: bool,
+    serve_record_only: bool,
     cache_dir: Option<std::path::PathBuf>,
     event_log: Option<std::path::PathBuf>,
 }
@@ -91,6 +96,11 @@ fn parse_args() -> Args {
         warmup_delay_ms: number("--fake-warmup-delay-ms", 50),
         fail_start: args.iter().any(|a| a == "--fake-fail-start"),
         offline: args.iter().any(|a| a == "--offline"),
+        json_events: args.iter().any(|a| a == "--fake-json-events"),
+        unrecognized_startup: args.iter().any(|a| a == "--fake-unrecognized-startup"),
+        serve_record: args.iter().any(|a| a == "--fake-serve-record"),
+        serve_record_stale_pid: args.iter().any(|a| a == "--fake-serve-record-stale-pid"),
+        serve_record_only: args.iter().any(|a| a == "--fake-serve-record-only"),
         cache_dir: arg_value(&args, "--fake-cache-dir").map(std::path::PathBuf::from),
         event_log,
     }
@@ -106,6 +116,118 @@ fn cache_marker(cache_dir: &std::path::Path, model: &str) -> std::path::PathBuf 
 
 fn status_line(message: &str) {
     println!("{} {message}", chrono::Local::now().format("%H:%M:%S"));
+}
+
+fn emit_loading(json_events: bool, model: &str) {
+    if json_events {
+        println!("{}", json!({"event": "loading", "model": model}));
+    } else {
+        status_line(&format!("Loading · {model}"));
+    }
+}
+
+fn emit_warming(json_events: bool, step: u64, total: u64) {
+    if json_events {
+        println!(
+            "{}",
+            json!({"event": "warming_up", "step": step, "total": total})
+        );
+    } else {
+        status_line(&format!("Warming up · {step} of {total} steps"));
+    }
+}
+
+fn emit_ready(json_events: bool) {
+    if json_events {
+        println!("{}", json!({"event": "ready"}));
+    } else {
+        status_line("Ready");
+    }
+}
+
+fn emit_download_progress(json_events: bool, model: &str, fraction: f64) {
+    if json_events {
+        let total_bytes = 2_000_000_000.0;
+        println!(
+            "{}",
+            json!({
+                "event": "download_progress",
+                "repo": model,
+                "done_bytes": fraction * total_bytes,
+                "total_bytes": total_bytes,
+                "percent": fraction * 100.0,
+            })
+        );
+    } else {
+        println!(
+            "Downloading {}: {:.2} of 2.00 GB ({:.0}%)",
+            model,
+            fraction * 2.0,
+            fraction * 100.0
+        );
+    }
+}
+
+fn fake_runtime_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("FREESIDE_SPLASH_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    std::env::var_os("HOME").map(|home| {
+        std::path::PathBuf::from(home).join("Library/Application Support/Splash/runtime")
+    })
+}
+
+struct ServeRecordWriter {
+    path: Option<std::path::PathBuf>,
+    pid: u32,
+}
+
+impl ServeRecordWriter {
+    fn new(enabled: bool, port: u16, stale_pid: bool) -> Self {
+        let path = enabled
+            .then(fake_runtime_dir)
+            .flatten()
+            .map(|dir| dir.join(format!("serve-{port}.json")));
+        let pid = if stale_pid {
+            process::id().wrapping_add(1_000_000)
+        } else {
+            process::id()
+        };
+        Self { path, pid }
+    }
+
+    fn write(&self, mut record: Value) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        record["pid"] = json!(self.pid);
+        let sibling = path.with_file_name(format!(
+            ".{}.{}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("serve-record"),
+            self.pid
+        ));
+        if std::fs::write(&sibling, record.to_string()).is_err() {
+            let _ = std::fs::remove_file(&sibling);
+            return;
+        }
+        if std::fs::rename(&sibling, path).is_err() {
+            let _ = std::fs::remove_file(&sibling);
+        }
+    }
+
+    fn failed(&self, kind: &str, message: &str) {
+        self.write(json!({
+            "phase": "failed",
+            "failure": {"kind": kind, "message": message},
+        }));
+    }
 }
 
 fn record(event_log: Option<&std::path::Path>, line: &str) {
@@ -402,19 +524,25 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() {
     let args = parse_args();
+    let pid = process::id();
+    let serve_record =
+        ServeRecordWriter::new(args.serve_record, args.port, args.serve_record_stale_pid);
+    serve_record.write(json!({"phase": "starting"}));
     record(
         args.event_log.as_deref(),
-        &format!("start {} {}", process::id(), args.model),
+        &format!("start {} {}", pid, args.model),
     );
     println!(
         "Fake Splash starting for {} on port {} (PID {})",
-        args.model,
-        args.port,
-        process::id()
+        args.model, args.port, pid
     );
 
     if args.fail_start {
         tokio::time::sleep(Duration::from_millis(20)).await;
+        serve_record.failed(
+            "internal",
+            "intentional startup failure (--fake-fail-start)",
+        );
         eprintln!("Fake Splash: intentional startup failure (--fake-fail-start)");
         process::exit(3);
     }
@@ -423,10 +551,19 @@ async fn main() {
         && let Some(dir) = &args.cache_dir
         && !cache_marker(dir, &args.model).exists()
     {
-        eprintln!(
-            "Fake Splash: model {} is not installed locally (HF_HUB_OFFLINE is set)",
+        let message = format!(
+            "model {} is not installed locally (HF_HUB_OFFLINE is set)",
             args.model
         );
+        serve_record.failed("install", &message);
+        if args.serve_record_only {
+            eprintln!("Fake Splash: model {} unavailable", args.model);
+        } else if args.json_events {
+            println!("{}", json!({"event": "missing_model", "model": args.model}));
+            eprintln!("Fake Splash: model {} unavailable", args.model);
+        } else {
+            eprintln!("Fake Splash: {message}");
+        }
         process::exit(4);
     }
 
@@ -435,13 +572,23 @@ async fn main() {
         tokio::time::sleep(Duration::from_millis(args.slow_start_ms)).await;
     }
 
+    if args.unrecognized_startup {
+        println!("Downloading ??? malformed progress line");
+    }
+
     if args.warmup_steps > 0 {
-        status_line(&format!("Loading · {}", args.model));
+        if !args.serve_record_only {
+            emit_loading(args.json_events, &args.model);
+        }
+        serve_record.write(json!({"phase": "loading"}));
         for step in 0..=args.warmup_steps {
-            status_line(&format!(
-                "Warming up · {step} of {} steps",
-                args.warmup_steps
-            ));
+            if !args.serve_record_only {
+                emit_warming(args.json_events, step, args.warmup_steps);
+            }
+            serve_record.write(json!({
+                "phase": "warming",
+                "warmup": {"steps_done": step, "steps": args.warmup_steps},
+            }));
             if step >= args.warmup_steps {
                 break;
             }
@@ -457,12 +604,9 @@ async fn main() {
         let steps = 4u64;
         for i in 0..=steps {
             let fraction = i as f64 / steps as f64;
-            println!(
-                "Downloading {}: {:.2} of 2.00 GB ({:.0}%)",
-                args.model,
-                fraction * 2.0,
-                fraction * 100.0
-            );
+            if !args.serve_record_only {
+                emit_download_progress(args.json_events, &args.model, fraction);
+            }
             if i < steps {
                 tokio::time::sleep(Duration::from_millis(
                     (args.download_delay_ms / steps).max(1),
@@ -476,11 +620,15 @@ async fn main() {
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(cache_marker(dir, &args.model), b"ready\n");
     }
-    status_line(&format!("Loading · {}", args.model));
+    if !args.serve_record_only {
+        emit_loading(args.json_events, &args.model);
+    }
+    serve_record.write(json!({"phase": "loading"}));
 
     let listener = match TcpListener::bind(("127.0.0.1", args.port)).await {
         Ok(l) => l,
         Err(e) => {
+            serve_record.failed("port", &format!("could not bind port {}: {e}", args.port));
             eprintln!("fake-splash: could not bind port {}: {e}", args.port);
             process::exit(1);
         }
@@ -488,19 +636,23 @@ async fn main() {
     let state = Arc::new(FakeState {
         model: args.model.clone(),
         aliases: args.aliases.clone(),
-        pid: process::id(),
+        pid,
         request_no: AtomicU64::new(0),
     });
     let app = Router::new().fallback(any(handle)).with_state(state);
-    status_line("Ready");
+    serve_record.write(json!({"phase": "ready"}));
+    if !args.serve_record_only {
+        emit_ready(args.json_events);
+    }
     let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
     if let Err(e) = serve.await {
         eprintln!("fake-splash: server error: {e}");
         process::exit(1);
     }
     println!("Fake Splash received shutdown signal, stopping ...");
+    serve_record.failed("stopped", "server stopped");
     record(
         args.event_log.as_deref(),
-        &format!("exit {} {} code=0", process::id(), args.model),
+        &format!("exit {} {} code=0", pid, args.model),
     );
 }

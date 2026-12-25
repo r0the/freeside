@@ -1,0 +1,57 @@
+{
+  "fixtureVersion": 1,
+  "name": "v2-structured-json-event-lines",
+  "description": "Optional machine-readable JSON event lines emitted by Splash or the test double.",
+  "lines": [
+    {
+      "input": "{\"event\":\"download_progress\",\"repo\":\"owner/model\",\"done_bytes\":500000000,\"total_bytes\":2000000000,\"percent\":25}",
+      "kind": "event",
+      "expect": {
+        "event": "download_progress",
+        "repo": "owner/model",
+        "doneBytes": 500000000,
+        "totalBytes": 2000000000,
+        "percent": 25
+      }
+    },
+    {
+      "input": "{\"type\":\"download_progress\",\"repo\":\"owner/model\",\"doneBytes\":250000000,\"totalBytes\":1000000000,\"percent\":25}",
+      "kind": "event",
+      "expect": {
+        "event": "download_progress",
+        "repo": "owner/model",
+        "doneBytes": 250000000,
+        "totalBytes": 1000000000,
+        "percent": 25
+      }
+    },
+    {
+      "input": "{\"event\":\"loading\",\"model\":\"owner/model\"}",
+      "kind": "event",
+      "expect": {"event": "loading", "model": "owner/model"}
+    },
+    {
+      "input": "{\"event\":\"warming_up\",\"step\":2,\"total\":4}",
+      "kind": "event",
+      "expect": {"event": "warming_up", "step": 2, "total": 4}
+    },
+    {
+      "input": "{\"event\":\"ready\"}",
+      "kind": "event",
+      "expect": {"event": "ready"}
+    },
+    {
+      "input": "{\"event\":\"missing_model\",\"model\":\"owner/model\"}",
+      "kind": "event",
+      "expect": {"event": "missing_model"}
+    },
+    {
+      "input": "{\"event\":\"future_unknown_event\",\"phase\":\"x\"}",
+      "kind": "unrecognized"
+    },
+    {
+      "input": "{\"event\":\"download_progress\",",
+      "kind": "unrecognized"
+    }
+  ]
+}

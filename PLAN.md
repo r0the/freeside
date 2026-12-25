@@ -372,75 +372,38 @@ first version but should be addressed in the order listed.
   request count; existing integration tests stay green (`fmt`, `clippy -D
   warnings`, `cargo test`).
 
-### 10.2 Robust Splash output handling (priority 2, open)
+### 10.2 Live-tail request streaming (priority 3, Stage 2, open)
 
-**Problem today:** Download progress and "model is missing locally" detection
-are scraped from human-readable Splash output (`parse_download_line`,
-`line_indicates_missing_model`, `observe_splash_line`). Any wording change in
-Splash silently breaks progress, missing detection or finalization.
+**Problem today:** Stage 1 of the streaming work receives and validates the
+full request body before forwarding; large uploads still wait for the complete
+body and go through a temp-file spool before the queue/lease is granted and the
+request reaches Splash. Queueing, model switching and loading cannot overlap
+with the remaining upload.
 
-**Goal:** Make the router resilient to Splash output changes and surface
-unrecognized output instead of failing silently.
+**Goal:** Once the top-level `model` field is known and the lease is granted,
+forward the buffered/spooled prefix plus the remaining request body live to
+Splash. Requests whose `model` appears early avoid waiting for the full upload
+and avoid a full spool round-trip, while memory stays bounded and Stage 1
+behavior remains the fallback.
 
-**Design:** Centralize all Splash-specific parsing in one adapter module with
-explicit, versioned fixtures. Prefer structured sources where Splash offers
-them (JSON `/status`, `/ready`, exit codes or machine-readable events) over log
-text. Keep the log parser only as a documented compatibility fallback, log a
-warning when expected markers do not appear, and cover known Splash output
-variants with tests.
+**Design:** Read a bounded prefix until top-level `model` (and `stream` when
+available) is found; if it is not found within the threshold, fall back to the
+Stage 1 spool path. After resolving the model and acquiring the lease, stream
+the prefix (inline or temp file) followed by the remaining client body through
+a bounded channel with backpressure. Reject declared `Content-Length` above
+`maxBodyBytes` immediately; for chunked uploads exceeding the limit mid-stream,
+cancel the upstream request and return `413 request_too_large` while no
+response has started. Keep alias rewriting streaming, update the `stream`
+metric flag if it is discovered later, and honor the shutdown/cancellation
+phases for body reads and upstream sends. Clean up temp data on all paths.
 
-**Acceptance:** Adapter tests cover current and historical output fixtures;
-availability/download state depends on structured signals where available;
-unexpected output produces a visible diagnostic without corrupting state.
+**Acceptance:** Tests prove queue/model switch overlaps a slow upload for early
+`model` fields, late or missing `model` falls back to the Stage 1 spool path,
+mid-upload limit violations return `413` without leaking upstream work, client
+aborts and forced shutdown clean up temp files/requests, memory stays bounded,
+and all existing request/response/streaming/metrics tests stay green.
 
-### 10.3 Bounded, ordered shutdown (priority 2, done)
-
-**Status:** Implemented; see [docs/streaming-io.md](docs/streaming-io.md) for
-the shutdown phases, cancellation points and configuration.
-
-**Problem today:** `serve()` waits without a timeout for graceful shutdown of
-the listener tasks before calling `manager.shutdown()`. The manager's
-`ShuttingDown` flag is only set after the listeners have drained, and open SSE
-streams can delay shutdown indefinitely.
-
-**Goal:** Bounded shutdown that stops accepting new work immediately, rejects
-queued work, and cleans up Splash and the state file reliably.
-
-**Design:** On SIGINT/SIGTERM, set the manager lifecycle to `ShuttingDown`
-first (fail queued requests, block new acquires) and initiate listener
-shutdown. Allow in-flight requests to finish up to a configurable grace period,
-then cancel remaining connections/streams, stop the Splash instance and remove
-the state file. Keep cleanup idempotent and add an overall shutdown deadline.
-
-**Acceptance:** Tests with in-flight SSE stream, queued switch/download and
-idle server prove shutdown finishes within the deadline; queued requests get
-`503 shutting_down`; no orphan Splash process or stale state file remains.
-
-### 10.4 Streaming request/response path (priority 3, Stage 1 done; Stage 2 open)
-
-**Status:** Stage 1 (bounded request/response streaming, no live-tail
-streaming) is implemented; see [docs/streaming-io.md](docs/streaming-io.md).
-Stage 2 (forwarding request bodies before they are fully received/validated,
-i.e. live-tail upload streaming) remains open.
-
-**Problem today:** Request bodies up to `maxBodyBytes` (default 128 MiB) are
-fully buffered in memory, as are non-SSE responses (plus up to 16 MiB of
-observation buffering). Parallel large requests are a memory risk.
-
-**Goal:** Bound per-request memory independently of body/response size while
-preserving OpenAI compatibility, model rewriting, size limits and metrics.
-
-**Design:** Stream request bodies toward Splash instead of buffering the whole
-body; extract the `model` field with a streaming/bounded JSON pre-scan or
-spool larger bodies to a temporary file. Forward responses as a stream in all
-cases; make the metrics observer incremental and bounded (the rewrite path
-already buffers only complete SSE lines). Apply the configured size limit
-before any spooling/buffering and clean up temporary data reliably.
-
-**Acceptance:** Large request/response tests show bounded memory and unchanged
-`413` behaviour, model alias rewriting, SSE streaming and metrics recording.
-
-### 10.5 Remove blocking calls from async paths (priority 3, open)
+### 10.3 Remove blocking calls from async paths (priority 3, open)
 
 **Problem today:** `vm_stat` every 3 s, `ps` for orphan detection/process
 metadata and several `std::fs` operations run directly in async tasks and can
@@ -457,7 +420,7 @@ locks across blocking sections; use atomic file replacement for state/stats.
 **Acceptance:** No blocking subprocess/filesystem calls on async request or
 scheduler paths; behavior and sampling intervals unchanged; tests still pass.
 
-### 10.6 Forward headers via allowlist (priority 3, open)
+### 10.4 Forward headers via allowlist (priority 3, open)
 
 **Problem today:** Client request headers are forwarded to Splash using a
 denylist (hop-by-hop, `Host`, `Content-Length`, `Authorization`, `x-api-key`).
@@ -475,7 +438,7 @@ that cookies, forwarded headers and auth headers never reach Splash.
 `Cookie`, `X-Forwarded-*`, `Authorization`, `x-api-key`) are absent upstream,
 while supported clients and internal auth continue to work.
 
-### 10.7 Configuration and instance safety (priority 3, open)
+### 10.5 Configuration and instance safety (priority 3, open)
 
 **Problem today:** Configuration is loaded once (changes require a restart),
 unknown JSON fields are silently ignored, and there is no single-instance lock
@@ -495,7 +458,7 @@ keeping the old configuration.
 second instance exits cleanly without touching the running instance; reload
 (if implemented) preserves service on invalid input and has tests.
 
-### 10.8 Status page assets and CSP (priority 4, open)
+### 10.6 Status page assets and CSP (priority 4, open)
 
 **Problem today:** The status page embeds inline CSS/JavaScript, requiring
 `'unsafe-inline'` in the CSP, and its JavaScript has no automated tests.
@@ -513,7 +476,7 @@ behaviour test (e.g. with a headless runtime or isolated unit tests).
 works on local and WireGuard listeners; asset routes and basic interactions
 are covered by tests.
 
-### 10.9 Platform isolation (priority 4, open)
+### 10.7 Platform isolation (priority 4, open)
 
 **Problem today:** Process-group handling via `libc`/`pre_exec`, `ps`,
 `vm_stat` and LaunchAgent generation are Unix/macOS-specific and mixed into

@@ -97,10 +97,13 @@ impl TestServer {
         }
         let cfg_path = dir.path().join("config.json");
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let runtime_dir = dir.path().join("splash-runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_freeside"))
             .arg("--config")
             .arg(&cfg_path)
             .arg("serve")
+            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -894,6 +897,145 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
         )
         .await;
     assert_eq!(response.status(), 200);
+}
+
+async fn wait_for_availability(server: &TestServer, model_name: &str, state: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Value = server
+            .client()
+            .get(format!("{}/status?format=json", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let model = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == model_name)
+            .unwrap();
+        if model["availability"]["state"] == state {
+            return;
+        }
+        if Instant::now() > deadline {
+            panic!("model {model_name} did not reach {state}: {model}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn json_event_lines_drive_download_and_availability() {
+    let cache = tempfile::tempdir().unwrap();
+    let opts = Options {
+        default_args: vec![
+            "--fake-cache-dir".into(),
+            cache.path().to_string_lossy().into_owned(),
+            "--fake-download-delay-ms".into(),
+            "600".into(),
+            "--fake-json-events".into(),
+        ],
+        ..Default::default()
+    };
+    let server = TestServer::start(opts).await;
+    let response = server.chat("Model-A", json!({})).await;
+    assert_eq!(response.status(), 409);
+
+    let started = server
+        .client()
+        .post(format!("{}/v1/proxy/download", server.base))
+        .header("x-freeside-action", "download")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 202);
+    wait_for_availability(&server, "Model-A", "available").await;
+}
+
+#[tokio::test]
+async fn serve_record_drives_missing_detection_and_download_without_log_markers() {
+    let cache = tempfile::tempdir().unwrap();
+    let opts = Options {
+        default_args: vec![
+            "--fake-cache-dir".into(),
+            cache.path().to_string_lossy().into_owned(),
+            "--fake-download-delay-ms".into(),
+            "400".into(),
+            "--fake-serve-record".into(),
+            "--fake-serve-record-only".into(),
+        ],
+        ..Default::default()
+    };
+    let server = TestServer::start(opts).await;
+    let response = server.chat("Model-A", json!({})).await;
+    assert_eq!(response.status(), 409);
+    wait_for_availability(&server, "Model-A", "missing").await;
+
+    let started = server
+        .client()
+        .post(format!("{}/v1/proxy/download", server.base))
+        .header("x-freeside-action", "download")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 202);
+    wait_for_availability(&server, "Model-A", "available").await;
+}
+
+#[tokio::test]
+async fn stale_serve_record_is_ignored_and_log_fallback_starts_model() {
+    let opts = Options {
+        default_args: vec![
+            "--fake-serve-record".into(),
+            "--fake-serve-record-stale-pid".into(),
+        ],
+        ..Default::default()
+    };
+    let server = TestServer::start(opts).await;
+    let response = server.chat("Model-A", json!({})).await;
+    assert_eq!(response.status(), 200);
+    wait_for_availability(&server, "Model-A", "available").await;
+}
+
+#[tokio::test]
+async fn unrecognized_splash_output_logs_diagnostic_without_breaking_state() {
+    let opts = Options {
+        default_args: vec!["--fake-unrecognized-startup".into()],
+        ..Default::default()
+    };
+    let server = TestServer::start(opts).await;
+    let response = server.chat("Model-A", json!({})).await;
+    assert_eq!(response.status(), 200);
+    wait_for_availability(&server, "Model-A", "available").await;
+
+    let log_path = server._dir.path().join("freeside.log");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("splash.output.unrecognized") {
+            assert!(log.contains("start:Model-A"));
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("unrecognized Splash output diagnostic was not logged");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status: Value = server
+        .client()
+        .get(format!("{}/status?format=json", server.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["proxy"]["error"].is_null());
 }
 
 #[tokio::test]

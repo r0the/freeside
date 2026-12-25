@@ -1,0 +1,67 @@
+{
+  "fixtureVersion": 1,
+  "name": "v0-legacy-and-alternate-splash-output",
+  "description": "Plausible historical and alternate Splash progress/status wording kept as compatibility fallback.",
+  "lines": [
+    {
+      "input": "Downloading owner/model: 512.00 MB of 2.00 GB (25%)",
+      "kind": "event",
+      "expect": {
+        "event": "download_progress",
+        "repo": "owner/model",
+        "doneBytes": 512000000,
+        "totalBytes": 2000000000,
+        "percent": 25
+      }
+    },
+    {
+      "input": "Downloading owner/model: 0.50 GiB of 2.00 GiB",
+      "kind": "event",
+      "expect": {
+        "event": "download_progress",
+        "repo": "owner/model",
+        "doneBytes": 536870912,
+        "totalBytes": 2147483648
+      }
+    },
+    {
+      "input": "Downloading owner/model: 0.5/2 GB",
+      "kind": "event",
+      "expect": {
+        "event": "download_progress",
+        "repo": "owner/model",
+        "doneBytes": 500000000,
+        "totalBytes": 2000000000
+      }
+    },
+    {
+      "input": "Warming up: 2/5",
+      "kind": "event",
+      "expect": {"event": "warming_up", "step": 2, "total": 5}
+    },
+    {
+      "input": "Loading: owner/model",
+      "kind": "event",
+      "expect": {"event": "loading", "model": "owner/model"}
+    },
+    {
+      "input": "Loading model owner/model",
+      "kind": "event",
+      "expect": {"event": "loading", "model": "owner/model"}
+    },
+    {
+      "input": "Ready.",
+      "kind": "event",
+      "expect": {"event": "ready"}
+    },
+    {
+      "input": "model is missing locally",
+      "kind": "event",
+      "expect": {"event": "missing_model"}
+    },
+    {
+      "input": "Downloading owner/model without size",
+      "kind": "unrecognized"
+    }
+  ]
+}

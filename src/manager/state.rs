@@ -1,3 +1,4 @@
+use crate::splash_output::line_indicates_missing_model;
 use crate::stats::{Counter, StatRecord, StatsStore, now_iso};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -538,14 +539,16 @@ impl RouterState {
         message: &str,
         elapsed_ms: u64,
         started_at: &str,
+        structured_missing: bool,
     ) -> bool {
-        let missing = self
-            .splash_log
-            .lines
-            .iter()
-            .rev()
-            .take(80)
-            .any(|l| line_indicates_missing_model(&l.line));
+        let missing = structured_missing
+            || self
+                .splash_log
+                .lines
+                .iter()
+                .rev()
+                .take(80)
+                .any(|l| line_indicates_missing_model(&l.line));
         if missing {
             self.set_local(model_key, Local::Missing);
             self.serving = Serving::Idle;
@@ -648,15 +651,6 @@ impl RouterState {
     }
 }
 
-pub(super) fn line_indicates_missing_model(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    lower.contains("hf_hub_offline")
-        || lower.contains("not installed")
-        || lower.contains("not available locally")
-        || lower.contains("model is missing")
-        || lower.contains("no local model")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,7 +697,7 @@ mod tests {
             ts: now_iso(),
             line: "model is missing locally".into(),
         });
-        let missing = state.mark_start_failed(0, "exit", 5, "2026-01-01T00:00:00.000Z");
+        let missing = state.mark_start_failed(0, "exit", 5, "2026-01-01T00:00:00.000Z", false);
         assert!(missing);
         assert!(state.serving.is_idle());
         assert_eq!(state.local(0), Some(&Local::Missing));
@@ -712,10 +706,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_start_structured_missing_sets_missing_without_log_line() {
+        let mut state = test_state(1);
+        state.begin_serving(0, "M", "owner/M");
+        let missing = state.mark_start_failed(
+            0,
+            "install: not installed",
+            5,
+            "2026-01-01T00:00:00.000Z",
+            true,
+        );
+        assert!(missing);
+        assert!(state.serving.is_idle());
+        assert_eq!(state.local(0), Some(&Local::Missing));
+    }
+
+    #[test]
     fn failed_start_sets_failed_and_keeps_model_retryable() {
         let mut state = test_state(1);
         state.begin_serving(0, "M", "owner/M");
-        let missing = state.mark_start_failed(0, "boom", 7, "2026-01-01T00:00:00.000Z");
+        let missing = state.mark_start_failed(0, "boom", 7, "2026-01-01T00:00:00.000Z", false);
         assert!(!missing);
         assert_eq!(state.serving.phase().as_str(), "failed");
         assert_eq!(state.serving.error(), Some("boom"));

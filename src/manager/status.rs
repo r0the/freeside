@@ -1,6 +1,6 @@
 use super::Manager;
-use super::downloads::{parse_download_line, strip_splash_timestamp};
 use super::state::{ActiveRequest, Local, MetricsPatch, Phase, RouterState};
+use crate::splash_output::{self, SplashEvent, SplashLine};
 use crate::stats::{StatRecord, now_iso, summarize_records};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -771,38 +771,48 @@ fn sample_host_memory() -> Option<Value> {
 }
 
 pub(super) fn observe_splash_line(inner: &mut RouterState, line: &str) {
-    let line = strip_splash_timestamp(line.trim_start());
-    // "Warming up · 3 of 10 steps"
-    if let Some(rest) = line.strip_prefix("Warming up · ") {
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() >= 3
-            && let (Ok(step), Ok(total)) = (parts[0].parse::<u64>(), parts[2].parse::<u64>())
-        {
-            inner.loading_progress =
-                Some(json!({"stage": "warming_up", "step": step, "totalSteps": total}));
+    if let SplashLine::Event(event) = splash_output::classify_line(line) {
+        apply_splash_event(inner, &event);
+    }
+}
+
+pub(super) fn apply_splash_event(inner: &mut RouterState, event: &SplashEvent) {
+    match event {
+        SplashEvent::WarmingUp { step, total } => {
+            inner.loading_progress = Some(json!({
+                "stage": "warming_up",
+                "step": step,
+                "totalSteps": total,
+            }));
         }
-    }
-    if let Some(parsed) = parse_download_line(line) {
-        let percent = parsed.percent.unwrap_or_else(|| {
-            if parsed.total_bytes > 0.0 {
-                (parsed.done_bytes / parsed.total_bytes * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            }
-        });
-        inner.downloads.insert(
-            parsed.repo.clone(),
-            json!({
-                "repo": parsed.repo,
-                "state": if percent >= 100.0 { "done" } else { "downloading" },
-                "doneBytes": parsed.done_bytes.round(),
-                "totalBytes": parsed.total_bytes.round(),
-                "percent": percent,
-                "updatedAt": now_iso(),
-            }),
-        );
-    }
-    if line.starts_with("Ready") {
-        inner.loading_progress = None;
+        SplashEvent::DownloadProgress {
+            repo,
+            done_bytes,
+            total_bytes,
+            percent,
+        } => {
+            let percent = percent.unwrap_or_else(|| {
+                if *total_bytes > 0.0 {
+                    (done_bytes / total_bytes * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            });
+            inner.downloads.insert(
+                repo.clone(),
+                json!({
+                    "repo": repo,
+                    "state": if percent >= 100.0 { "done" } else { "downloading" },
+                    "doneBytes": done_bytes.round(),
+                    "totalBytes": total_bytes.round(),
+                    "percent": percent,
+                    "updatedAt": now_iso(),
+                }),
+            );
+        }
+        SplashEvent::Ready => {
+            inner.loading_progress = None;
+        }
+        SplashEvent::Loading { .. } | SplashEvent::MissingModel => {}
     }
 }

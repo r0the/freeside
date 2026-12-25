@@ -12,9 +12,11 @@ listener is restricted at the socket level via a CIDR allowlist.
 
 Details and milestones are in [PLAN.md](PLAN.md); the language decision is
 documented in [docs/adr/0001-language-rust.md](docs/adr/0001-language-rust.md),
-the internal state model in [docs/state-model.md](docs/state-model.md), and
-the streaming I/O and bounded shutdown behavior in
-[docs/streaming-io.md](docs/streaming-io.md).
+the internal state model in [docs/state-model.md](docs/state-model.md), the
+streaming I/O and bounded shutdown behavior in
+[docs/streaming-io.md](docs/streaming-io.md), and the Splash output adapter
+(structured signals, log fallback, diagnostics) in
+[docs/splash-output.md](docs/splash-output.md).
 
 ## Requirements
 
