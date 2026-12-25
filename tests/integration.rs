@@ -77,7 +77,7 @@ impl TestServer {
         }
         let event_log_path = opts
             .record_headers
-            .then(|| dir.path().join("splash-events.jsonl"));
+            .then_some(dir.path().join("splash-events.jsonl"));
         let mut default_args = opts.default_args;
         if let Some(path) = &event_log_path {
             default_args.push("--fake-event-log".into());
@@ -126,7 +126,7 @@ impl TestServer {
             .unwrap();
         let base = format!("http://127.0.0.1:{listen_port}");
         let wg_enabled = cfg["wireguard"]["enabled"].as_bool().unwrap_or(false);
-        let wg_base = wg_enabled.then(|| format!("http://127.0.0.1:{wg_port}"));
+        let wg_base = wg_enabled.then_some(format!("http://127.0.0.1:{wg_port}"));
         let srv = Self {
             child,
             base,

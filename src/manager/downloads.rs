@@ -452,7 +452,7 @@ impl Manager {
                         let rate = delta / elapsed;
                         prev.bytes_per_second = Some(rate);
                         prev.eta_seconds = (total_bytes > done_bytes && rate > 0.0)
-                            .then(|| (total_bytes - done_bytes) / rate);
+                            .then_some((total_bytes - done_bytes) / rate);
                     }
                     prev.done_bytes = done_bytes;
                     prev.total_bytes = Some(total_bytes);

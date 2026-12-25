@@ -741,7 +741,7 @@ fn parse_loading_line(text: &str) -> Option<SplashEvent> {
         rest.trim()
     };
     Some(SplashEvent::Loading {
-        model: (!rest.is_empty()).then(|| rest.to_string()),
+        model: (!rest.is_empty()).then_some(rest.to_string()),
     })
 }
 
