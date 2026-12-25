@@ -14,7 +14,7 @@ local access and access over WireGuard (transport-level allowlist).
 
 ## 1. Goals
 
-### First version (M0–M2)
+### First version
 
 - **OpenAI API only:** Only OpenAI-compatible endpoints are supported
   (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`
@@ -60,7 +60,8 @@ local access and access over WireGuard (transport-level allowlist).
 
 ## 2. Technology decision
 
-**Working assumption: Rust (edition 2024), target binary for macOS arm64.**
+**Decision: Rust (edition 2024), target binary for macOS arm64**
+(see [ADR 0001](docs/adr/0001-language-rust.md)).
 
 Building blocks:
 
@@ -81,12 +82,6 @@ persisted as JSON Lines.
 
 Rationale: memory-safe, strongly typed, good streaming and HTTP support, a
 single binary, easy to maintain for a long-lived service.
-
-**Decision point in milestone M0:** If Rust is not practical to maintain, Go
-is the preferred alternative (`net/http`, `argon2`, one binary). Swift only
-makes sense if a native Mac app with menu bar/Keychain is also desired. The
-decision is recorded as an ADR in the repo before implementation code is
-written.
 
 ## 3. Architecture
 
@@ -226,42 +221,6 @@ keys, sessions, usage events, and audit log.
 
 ## 7. Milestones
 
-### M0 – Project foundation and decision
-
-- ADR for the language (Rust, alternative Go) and the configuration
-  structure.
-- Cargo project, module structure, CLI skeleton (`serve`, `--config`,
-  `--version`, `doctor`), CI with `fmt`, `clippy -D warnings`, tests.
-- Configuration schema and validation, logging foundation.
-- **Done when:** Binary starts, configuration validates, and tests run in
-  CI.
-
-### M1 – Core parity with `splash-proxy` (OpenAI, local)
-
-- Port of model resolution, aliases, queue, model switching, drain,
-  streaming, OpenAI error formats, log/statistics, memory sampling, and
-  orphan cleanup.
-- Port of the existing OpenAI tests against the Rust fake Splash
-  (`src/bin/fake_splash.rs`) as a parity suite; Anthropic-specific tests are
-  dropped.
-- Local listener `127.0.0.1:8000` only; no auth, no WireGuard.
-- **Done when:** The parity suite is green and a real local OpenAI client
-  (including streaming) works.
-
-### M2 – WireGuard access and status page (first version)
-
-- WireGuard listener with allowlist (configured WG network only),
-  default-deny, header sanitization toward Splash.
-- Status page including Splash log and statistics, reachable on both
-  listeners.
-- `doctor` check for WG interface/allowlist, firewall hints.
-- Log rotation, service installation, documentation (including WireGuard
-  setup).
-- Tests for allowlist, route isolation, header leaks, streaming over WG.
-- **Done when:** A client over WireGuard can use the OpenAI API without a
-  key, non-WG sources are rejected, port 8000 is not reachable from outside,
-  and the status page works over WireGuard.
-
 ### M3 – Later: Auth, users, and SQLite
 
 - SQLite schema/migrations, users (`admin`/`member`), sessions, API keys
@@ -305,14 +264,13 @@ keys, sessions, usage events, and audit log.
 
 ## 9. Open decisions
 
-1. **Language:** Confirm Rust or switch to Go (decision in M0).
-2. **Service start:** LaunchAgent (logged-in user) or LaunchDaemon with a
+1. **Service start:** LaunchAgent (logged-in user) or LaunchDaemon with a
    dedicated service account?
-3. **Replacement:** Will `splash-proxy` be replaced by Freeside? Existing
+2. **Replacement:** Will `splash-proxy` be replaced by Freeside? Existing
    data (statistics, configuration) does not have to be migrated.
-4. **WireGuard endpoint:** Under which address/port is the WG network
+3. **WireGuard endpoint:** Under which address/port is the WG network
    reachable (default proposal `10.77.0.0/24`, listener on `:8080`)?
-5. **Later auth:** Should M3 come immediately or only once additional
+4. **Later auth:** Should M3 come immediately or only once additional
    networks or people get access? (Not part of the first version.)
 
 ## 10. Technical follow-up backlog
