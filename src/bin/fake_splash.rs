@@ -102,6 +102,10 @@ fn cache_marker(cache_dir: &std::path::Path, model: &str) -> std::path::PathBuf 
     cache_dir.join(format!("{safe}.ready"))
 }
 
+fn status_line(message: &str) {
+    println!("{} {message}", chrono::Local::now().format("%H:%M:%S"));
+}
+
 fn record(event_log: Option<&std::path::Path>, line: &str) {
     if let Some(path) = event_log {
         use std::io::Write;
@@ -419,9 +423,12 @@ async fn main() {
     tokio::time::sleep(Duration::from_millis(args.start_delay_ms)).await;
 
     if args.warmup_steps > 0 {
-        println!("Loading · {}", args.model);
+        status_line(&format!("Loading · {}", args.model));
         for step in 0..=args.warmup_steps {
-            println!("Warming up · {step} of {} steps", args.warmup_steps);
+            status_line(&format!(
+                "Warming up · {step} of {} steps",
+                args.warmup_steps
+            ));
             if step >= args.warmup_steps {
                 break;
             }
@@ -456,7 +463,7 @@ async fn main() {
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(cache_marker(dir, &args.model), b"ready\n");
     }
-    println!("Loading · {}", args.model);
+    status_line(&format!("Loading · {}", args.model));
 
     let listener = match TcpListener::bind(("127.0.0.1", args.port)).await {
         Ok(l) => l,
@@ -472,7 +479,7 @@ async fn main() {
         request_no: AtomicU64::new(0),
     });
     let app = Router::new().fallback(any(handle)).with_state(state);
-    println!("Ready");
+    status_line("Ready");
     let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
     if let Err(e) = serve.await {
         eprintln!("fake-splash: server error: {e}");

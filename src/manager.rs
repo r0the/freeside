@@ -1275,7 +1275,7 @@ impl Manager {
         }
         {
             let mut inner = self.inner.lock().await;
-            if inner.shutting_down {
+            if inner.shutting_down || inner.phase != Phase::Stopped {
                 return false;
             }
             let Some(av) = inner.availability.get_mut(model_key) else {
@@ -1319,7 +1319,7 @@ impl Manager {
         tokio::time::sleep(Duration::from_millis(500)).await;
         for model_key in 0..self.cfg.models.len() {
             loop {
-                if self.is_shutting_down().await {
+                if self.is_shutting_down().await || self.phase().await != Phase::Stopped {
                     return;
                 }
                 let state = {
@@ -1441,21 +1441,8 @@ impl Manager {
     }
 
     async fn observe_download_line(&self, model_key: usize, line: &str) {
+        let line = strip_splash_timestamp(line.trim());
         let parsed = parse_download_line(line);
-        // Splash's native log lines may start with "HH:MM:SS ".
-        let line = line.trim();
-        let line = if line.len() >= 9
-            && line.as_bytes()[2] == b':'
-            && line.as_bytes()[5] == b':'
-            && line.as_bytes()[8] == b' '
-            && line[..2].chars().all(|c| c.is_ascii_digit())
-            && line[3..5].chars().all(|c| c.is_ascii_digit())
-            && line[6..8].chars().all(|c| c.is_ascii_digit())
-        {
-            &line[9..]
-        } else {
-            line
-        };
         let lower = line.to_lowercase();
         let starts_loading = lower.starts_with("loading")
             || lower.starts_with("warming up")
@@ -2350,6 +2337,24 @@ struct ParsedDownload {
     percent: Option<f64>,
 }
 
+/// Splash prefixes its status lines (`Loading · …`, `Warming up · …`,
+/// `Ready · …`) with a local `HH:MM:SS ` timestamp.
+fn strip_splash_timestamp(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 9
+        && bytes[0..2].iter().all(|b| b.is_ascii_digit())
+        && bytes[2] == b':'
+        && bytes[3..5].iter().all(|b| b.is_ascii_digit())
+        && bytes[5] == b':'
+        && bytes[6..8].iter().all(|b| b.is_ascii_digit())
+        && bytes[8] == b' '
+    {
+        &line[9..]
+    } else {
+        line
+    }
+}
+
 fn parse_download_line(line: &str) -> Option<ParsedDownload> {
     // "Downloading repo: 0.50 of 2.00 GB (25%)"
     let rest = line.strip_prefix("Downloading ")?;
@@ -2385,6 +2390,7 @@ fn line_indicates_missing_model(line: &str) -> bool {
 }
 
 fn observe_splash_line(inner: &mut Inner, line: &str) {
+    let line = strip_splash_timestamp(line.trim_start());
     // "Warming up · 3 of 10 steps"
     if let Some(rest) = line.strip_prefix("Warming up · ") {
         let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -2857,4 +2863,33 @@ async fn run_prep_process(
             .await;
     }
     mgr.clear_download_job(model_key).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_splash_status_timestamps() {
+        assert_eq!(
+            strip_splash_timestamp("12:34:56 Loading · owner/model"),
+            "Loading · owner/model"
+        );
+        assert_eq!(
+            strip_splash_timestamp("Loading · owner/model"),
+            "Loading · owner/model"
+        );
+        assert_eq!(strip_splash_timestamp("äöü Loading"), "äöü Loading");
+        assert_eq!(strip_splash_timestamp("1:34:56 Loading"), "1:34:56 Loading");
+    }
+
+    #[test]
+    fn parses_download_progress_lines() {
+        let parsed = parse_download_line("Downloading owner/model: 0.50 of 2.00 GB (25%)").unwrap();
+        assert_eq!(parsed.repo, "owner/model");
+        assert_eq!(parsed.done_bytes, 500_000_000.0);
+        assert_eq!(parsed.total_bytes, 2_000_000_000.0);
+        assert_eq!(parsed.percent, Some(25.0));
+        assert!(parse_download_line("12:34:56 Downloading owner/model: 0.50 of 2.00 GB").is_none());
+    }
 }
