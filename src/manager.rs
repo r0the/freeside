@@ -2529,6 +2529,9 @@ async fn terminate_process_group(child: &mut Child) {
     let pid = child.id();
     if let Some(pid) = pid {
         unsafe {
+            // A preparation process paused at the start of model loading must
+            // be resumed before SIGTERM can be handled.
+            libc::kill(-(pid as i32), libc::SIGCONT);
             libc::kill(-(pid as i32), libc::SIGTERM);
         }
     }
@@ -2859,6 +2862,14 @@ async fn run_prep_process(
                     .unwrap_or(false)
             };
             if loading_started {
+                // Splash prints "Loading" before it starts loading weights.
+                // Pause it until the previously serving instance has been
+                // drained and stopped so two models never load concurrently.
+                if let Some(pid) = prep_pid {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGSTOP);
+                    }
+                }
                 let op_guard = mgr.operation_lock.clone().lock_owned().await;
                 if cancel_rx.try_recv().is_ok() {
                     cancelled = true;
@@ -2868,6 +2879,11 @@ async fn run_prep_process(
                     .await;
                 mgr.stop_serving_for_download().await;
                 guard = Some(op_guard);
+                if let Some(pid) = prep_pid {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGCONT);
+                    }
+                }
             } else {
                 tokio::select! {
                     _ = &mut cancel_rx => {
