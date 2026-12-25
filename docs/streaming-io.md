@@ -36,9 +36,13 @@ implemented.
      RAM. The scanner records the count and raw byte length of top-level
      `model` string values so the new `Content-Length` is calculated exactly
      without buffering the body.
-6. `Content-Length` is forwarded explicitly with the final (possibly
-   rewritten) body length; hop-by-hop headers and client auth headers are
-   filtered as before.
+6. `Content-Length` is set explicitly with the exact final (possibly
+   rewritten or spooled) body length. Client headers are filtered by the
+   explicit allowlist in `src/http.rs` (only `Content-Type` and
+   `Content-Encoding` are forwarded, singly); all other headers are dropped
+   and Freeside-managed `Host`, `Content-Length` and optional internal
+   `Authorization` are used instead. See
+   [header-forwarding.md](header-forwarding.md).
 
 ## Response path
 

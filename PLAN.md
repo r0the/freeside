@@ -420,25 +420,7 @@ locks across blocking sections; use atomic file replacement for state/stats.
 **Acceptance:** No blocking subprocess/filesystem calls on async request or
 scheduler paths; behavior and sampling intervals unchanged; tests still pass.
 
-### 10.4 Forward headers via allowlist (priority 3, open)
-
-**Problem today:** Client request headers are forwarded to Splash using a
-denylist (hop-by-hop, `Host`, `Content-Length`, `Authorization`, `x-api-key`).
-Other headers such as `Cookie` or `X-Forwarded-*` are passed through.
-
-**Goal:** Only forward headers the OpenAI-compatible API actually needs.
-
-**Design:** Replace the denylist with an explicit allowlist of safe client
-headers (e.g. `Content-Type`, `Accept`, relevant `OpenAI-*` headers if
-supported) and drop everything else; continue to inject only the configured
-internal `splash.apiKey`. Keep a documented list for future endpoints and test
-that cookies, forwarded headers and auth headers never reach Splash.
-
-**Acceptance:** Tests assert that non-allowlisted client headers (including
-`Cookie`, `X-Forwarded-*`, `Authorization`, `x-api-key`) are absent upstream,
-while supported clients and internal auth continue to work.
-
-### 10.5 Configuration and instance safety (priority 3, open)
+### 10.4 Configuration and instance safety (priority 3, open)
 
 **Problem today:** Configuration is loaded once (changes require a restart),
 unknown JSON fields are silently ignored, and there is no single-instance lock
@@ -458,7 +440,7 @@ keeping the old configuration.
 second instance exits cleanly without touching the running instance; reload
 (if implemented) preserves service on invalid input and has tests.
 
-### 10.6 Status page assets and CSP (priority 4, open)
+### 10.5 Status page assets and CSP (priority 4, open)
 
 **Problem today:** The status page embeds inline CSS/JavaScript, requiring
 `'unsafe-inline'` in the CSP, and its JavaScript has no automated tests.
@@ -476,7 +458,7 @@ behaviour test (e.g. with a headless runtime or isolated unit tests).
 works on local and WireGuard listeners; asset routes and basic interactions
 are covered by tests.
 
-### 10.7 Platform isolation (priority 4, open)
+### 10.6 Platform isolation (priority 4, open)
 
 **Problem today:** Process-group handling via `libc`/`pre_exec`, `ps`,
 `vm_stat` and LaunchAgent generation are Unix/macOS-specific and mixed into

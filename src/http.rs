@@ -39,6 +39,57 @@ const HOP_BY_HOP: &[&str] = &[
     "proxy-connection",
 ];
 
+/// Client request headers that Freeside forwards to Splash.
+///
+/// Splash 1.9.1 reads only these client-supplied headers on its API routes:
+/// `Content-Type` (validated as JSON) and `Content-Encoding` (only absent or
+/// `identity` is accepted; anything else yields 415). All other client
+/// headers are ignored by Splash or are unsafe to forward (`Host`, `Origin`,
+/// `Cookie`, credentials, forwarding headers, hop-by-hop headers, etc.).
+/// See `docs/header-forwarding.md` for the full rationale.
+pub(crate) const FORWARDED_CLIENT_HEADERS: &[&str] = &["content-type", "content-encoding"];
+
+/// Build the exact set of headers Freeside attaches to an upstream Splash
+/// request.
+///
+/// This is the single place that decides request-header forwarding:
+///
+/// - Only names in [`FORWARDED_CLIENT_HEADERS`] are copied from the client.
+///   Each is forwarded only when the client sent exactly one header field.
+///   Duplicate `Content-Type`/`Content-Encoding` fields are omitted entirely
+///   rather than forwarding an ambiguous or combined value (Splash requires
+///   at most one of each).
+/// - `Content-Length` is always generated from `body_len`, the exact final
+///   (possibly rewritten/spooled) body length, never taken from the client.
+/// - `Authorization: Bearer <api_key>` is generated only when Freeside has an
+///   internal `splash.apiKey` configured. Client `Authorization`/`x-api-key`
+///   are never copied.
+/// - `Host` is intentionally not set here; reqwest derives it from the
+///   loopback upstream URL. Reqwest also adds its built-in default
+///   `Accept: */*`; a client `Accept` header is never copied.
+pub(crate) fn build_upstream_headers(
+    client_headers: &HeaderMap,
+    body_len: usize,
+    api_key: Option<&str>,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for name in FORWARDED_CLIENT_HEADERS {
+        let mut values = client_headers.get_all(*name).iter();
+        if let (Some(value), None) = (values.next(), values.next()) {
+            headers.insert(HeaderName::from_static(name), value.clone());
+        }
+    }
+    if let Ok(value) = HeaderValue::from_str(&body_len.to_string()) {
+        headers.insert(CONTENT_LENGTH, value);
+    }
+    if let Some(key) = api_key
+        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}"))
+    {
+        headers.insert(axum::http::header::AUTHORIZATION, value);
+    }
+    headers
+}
+
 pub struct AppState {
     pub manager: Arc<Manager>,
     pub require_allowlist: bool,
@@ -653,25 +704,9 @@ async fn forward(
             url,
         )
         .body(forward_body);
-    for (name, value) in headers.iter() {
-        let lower = name.as_str().to_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str())
-            || lower == "host"
-            || lower == "content-length"
-            || lower == "authorization"
-            || lower == "x-api-key"
-        {
-            continue;
-        }
-        if let Ok(v) = value.to_str() {
-            req_builder = req_builder.header(name.as_str(), v);
-        }
-    }
-    if let Ok(v) = HeaderValue::from_str(&body_len.to_string()) {
-        req_builder = req_builder.header(CONTENT_LENGTH, v);
-    }
-    if let Some(key) = &cfg.splash.api_key {
-        req_builder = req_builder.bearer_auth(key);
+    let upstream_headers = build_upstream_headers(headers, body_len, cfg.splash.api_key.as_deref());
+    for (name, value) in upstream_headers.iter() {
+        req_builder = req_builder.header(name, value);
     }
 
     let upstream_started = Instant::now();
@@ -1078,9 +1113,106 @@ impl Stream for ObservedStream {
 mod tests {
     use super::*;
 
+    fn header_names(headers: &HeaderMap) -> Vec<String> {
+        let mut names: Vec<String> = headers
+            .keys()
+            .map(|name| name.as_str().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn percent_decodes_model_ids() {
         assert_eq!(percent_decode("A%20Alias"), "A Alias");
         assert_eq!(percent_decode("plain"), "plain");
+    }
+
+    #[test]
+    fn upstream_headers_forward_only_allowlisted_client_headers() {
+        let mut client = HeaderMap::new();
+        client.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        client.insert("content-encoding", HeaderValue::from_static("identity"));
+        for (name, value) in [
+            ("host", "client.example:8000"),
+            ("content-length", "9999"),
+            ("authorization", "Bearer client-key"),
+            ("x-api-key", "client-x-key"),
+            ("origin", "http://127.0.0.1:8000"),
+            ("cookie", "session=secret"),
+            ("referer", "http://127.0.0.1:8000/status"),
+            ("user-agent", "client-agent"),
+            ("accept", "application/json"),
+            ("accept-encoding", "gzip"),
+            ("x-forwarded-for", "203.0.113.9"),
+            ("x-forwarded-host", "example.com"),
+            ("forwarded", "for=203.0.113.9"),
+            ("openai-organization", "org"),
+            ("anthropic-version", "2023-06-01"),
+            ("x-request-id", "abc"),
+            ("connection", "keep-alive"),
+            ("transfer-encoding", "chunked"),
+            ("x-custom", "drop-me"),
+        ] {
+            client.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static(value),
+            );
+        }
+        let upstream = build_upstream_headers(&client, 42, Some("internal-secret"));
+        assert_eq!(
+            header_names(&upstream),
+            vec![
+                "authorization",
+                "content-encoding",
+                "content-length",
+                "content-type"
+            ]
+        );
+        assert_eq!(upstream[CONTENT_TYPE], "application/json");
+        assert_eq!(upstream["content-encoding"], "identity");
+        assert_eq!(upstream[CONTENT_LENGTH], "42");
+        assert_eq!(upstream["authorization"], "Bearer internal-secret");
+        assert!(!upstream.contains_key("host"));
+        assert!(!upstream.contains_key("x-api-key"));
+    }
+
+    #[test]
+    fn upstream_headers_omit_internal_auth_without_configured_key() {
+        let mut client = HeaderMap::new();
+        client.insert("authorization", HeaderValue::from_static("Bearer client"));
+        client.insert("x-api-key", HeaderValue::from_static("client-key"));
+        let upstream = build_upstream_headers(&client, 0, None);
+        assert_eq!(header_names(&upstream), vec!["content-length"]);
+        assert_eq!(upstream[CONTENT_LENGTH], "0");
+    }
+
+    #[test]
+    fn upstream_headers_drop_duplicate_content_type_and_encoding() {
+        let mut client = HeaderMap::new();
+        client.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        client.append(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        client.append("content-encoding", HeaderValue::from_static("identity"));
+        client.append("content-encoding", HeaderValue::from_static("gzip"));
+        let upstream = build_upstream_headers(&client, 7, None);
+        assert_eq!(header_names(&upstream), vec!["content-length"]);
+    }
+
+    #[test]
+    fn upstream_headers_keep_single_content_type_and_encoding_case_insensitively() {
+        let mut client = HeaderMap::new();
+        client.insert(
+            HeaderName::from_bytes(b"Content-Type").unwrap(),
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        client.insert(
+            HeaderName::from_bytes(b"Content-Encoding").unwrap(),
+            HeaderValue::from_static("identity"),
+        );
+        let upstream = build_upstream_headers(&client, 11, Some("key"));
+        assert_eq!(upstream[CONTENT_TYPE], "application/json; charset=utf-8");
+        assert_eq!(upstream["content-encoding"], "identity");
+        assert_eq!(upstream[CONTENT_LENGTH], "11");
+        assert_eq!(upstream["authorization"], "Bearer key");
     }
 }

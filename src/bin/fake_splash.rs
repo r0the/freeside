@@ -36,6 +36,7 @@ struct Args {
     serve_record_only: bool,
     cache_dir: Option<std::path::PathBuf>,
     event_log: Option<std::path::PathBuf>,
+    record_headers: bool,
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -103,6 +104,7 @@ fn parse_args() -> Args {
         serve_record_only: args.iter().any(|a| a == "--fake-serve-record-only"),
         cache_dir: arg_value(&args, "--fake-cache-dir").map(std::path::PathBuf::from),
         event_log,
+        record_headers: args.iter().any(|a| a == "--fake-record-headers"),
     }
 }
 
@@ -248,6 +250,8 @@ struct FakeState {
     aliases: Vec<String>,
     pid: u32,
     request_no: AtomicU64,
+    event_log: Option<std::path::PathBuf>,
+    record_headers: bool,
 }
 
 impl FakeState {
@@ -299,6 +303,29 @@ async fn handle(State(state): State<Arc<FakeState>>, req: Request<Body>) -> Resp
         .await
         .unwrap_or_default();
     let pid = state.pid;
+
+    if state.record_headers {
+        let mut recorded = serde_json::Map::new();
+        for (name, value) in headers.iter() {
+            let values = recorded
+                .entry(name.as_str().to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(values) = values.as_array_mut() {
+                values.push(json!(String::from_utf8_lossy(value.as_bytes())));
+            }
+        }
+        record(
+            state.event_log.as_deref(),
+            &json!({
+                "event": "request_headers",
+                "method": method.as_str(),
+                "path": path,
+                "bodyLen": body.len(),
+                "headers": recorded,
+            })
+            .to_string(),
+        );
+    }
 
     if path == "/ready" {
         return json_response(
@@ -638,6 +665,8 @@ async fn main() {
         aliases: args.aliases.clone(),
         pid,
         request_no: AtomicU64::new(0),
+        event_log: args.event_log.clone(),
+        record_headers: args.record_headers,
     });
     let app = Router::new().fallback(any(handle)).with_state(state);
     serve_record.write(json!({"phase": "ready"}));

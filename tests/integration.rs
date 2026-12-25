@@ -8,6 +8,7 @@ struct TestServer {
     child: Child,
     base: String,
     wg_base: Option<String>,
+    event_log: Option<std::path::PathBuf>,
     _dir: TempDir,
     client: reqwest::Client,
 }
@@ -26,6 +27,7 @@ struct Options {
     shutdown_grace_seconds: Option<f64>,
     splash_api_key: Option<String>,
     default_args: Vec<String>,
+    record_headers: bool,
 }
 
 impl Default for Options {
@@ -42,6 +44,7 @@ impl Default for Options {
             shutdown_grace_seconds: None,
             splash_api_key: None,
             default_args: Vec::new(),
+            record_headers: false,
         }
     }
 }
@@ -72,8 +75,17 @@ impl TestServer {
         if let Some(key) = &opts.splash_api_key {
             splash["apiKey"] = json!(key);
         }
-        if !opts.default_args.is_empty() {
-            splash["defaultArgs"] = json!(opts.default_args);
+        let event_log_path = opts
+            .record_headers
+            .then(|| dir.path().join("splash-events.jsonl"));
+        let mut default_args = opts.default_args;
+        if let Some(path) = &event_log_path {
+            default_args.push("--fake-event-log".into());
+            default_args.push(path.to_string_lossy().into_owned());
+            default_args.push("--fake-record-headers".into());
+        }
+        if !default_args.is_empty() {
+            splash["defaultArgs"] = json!(default_args);
         }
         let mut wireguard = opts.wireguard.unwrap_or_else(|| json!({"enabled": false}));
         if wireguard.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
@@ -119,6 +131,7 @@ impl TestServer {
             child,
             base,
             wg_base,
+            event_log: event_log_path,
             _dir: dir,
             client,
         };
@@ -139,6 +152,23 @@ impl TestServer {
 
     fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    fn recorded_requests(&self) -> Vec<Value> {
+        let path = self.event_log.as_ref().expect("header recording disabled");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == "request_headers")
+            .collect()
+    }
+
+    fn recorded_request(&self, method: &str, path: &str) -> Value {
+        self.recorded_requests()
+            .into_iter()
+            .find(|event| event["method"] == method && event["path"] == path)
+            .unwrap_or_else(|| panic!("no recorded {method} {path} request"))
     }
 
     fn child_pid(&self) -> u32 {
@@ -256,6 +286,29 @@ async fn wait_process_dead(pid: i32) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(!process_alive(pid), "Splash process {pid} is still alive");
+}
+
+fn recorded_header_values(event: &Value, name: &str) -> Vec<String> {
+    event["headers"][name]
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn recorded_header_names(event: &Value) -> Vec<String> {
+    let mut names: Vec<String> = event["headers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    names.sort();
+    names
 }
 
 #[tokio::test]
@@ -699,6 +752,198 @@ async fn client_auth_headers_are_never_forwarded_without_internal_key() {
     let body: Value = res.json().await.unwrap();
     assert!(body["receivedAuth"].is_null());
     assert!(body["receivedApiKey"].is_null());
+}
+
+#[tokio::test]
+async fn allowlisted_headers_only_reach_splash() {
+    let opts = Options {
+        splash_api_key: Some("internal-secret".into()),
+        record_headers: true,
+        ..Default::default()
+    };
+    let srv = TestServer::start(opts).await;
+    let body = r#"{"model":"a","messages":[]}"#;
+    let res = srv
+        .client()
+        .post(format!("{}/v1/chat/completions", srv.base))
+        .header("content-type", "application/json")
+        .header("content-encoding", "identity")
+        .header("authorization", "Bearer client-key")
+        .header("x-api-key", "client-x-key")
+        .header("origin", "http://127.0.0.1:8000")
+        .header("cookie", "session=secret")
+        .header("referer", "http://127.0.0.1:8000/status")
+        .header("user-agent", "header-test-client")
+        .header("accept", "application/json")
+        .header("accept-encoding", "gzip")
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("x-forwarded-host", "example.com")
+        .header("forwarded", "for=203.0.113.9")
+        .header("openai-organization", "org-test")
+        .header("anthropic-version", "2023-06-01")
+        .header("x-request-id", "req-test")
+        .header("x-custom-header", "drop-me")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.headers().get("set-cookie").is_none());
+
+    let event = srv.recorded_request("POST", "/v1/chat/completions");
+    assert_eq!(
+        recorded_header_names(&event),
+        vec![
+            "accept",
+            "authorization",
+            "content-encoding",
+            "content-length",
+            "content-type",
+            "host",
+        ]
+    );
+    // reqwest adds its own default Accept; the client's "application/json" is
+    // not forwarded.
+    assert_eq!(recorded_header_values(&event, "accept"), vec!["*/*"]);
+    assert_eq!(
+        recorded_header_values(&event, "content-type"),
+        vec!["application/json"]
+    );
+    assert_eq!(
+        recorded_header_values(&event, "content-encoding"),
+        vec!["identity"]
+    );
+    assert_eq!(
+        recorded_header_values(&event, "authorization"),
+        vec!["Bearer internal-secret"]
+    );
+    assert_eq!(
+        recorded_header_values(&event, "content-length"),
+        vec![event["bodyLen"].as_u64().unwrap().to_string()]
+    );
+    let host = recorded_header_values(&event, "host");
+    assert_eq!(host.len(), 1);
+    assert!(host[0].starts_with("127.0.0.1:"), "host={host:?}");
+}
+
+#[tokio::test]
+async fn duplicate_content_headers_and_client_auth_are_dropped_without_internal_key() {
+    let opts = Options {
+        record_headers: true,
+        ..Default::default()
+    };
+    let srv = TestServer::start(opts).await;
+    let body = r#"{"model":"a","messages":[]}"#;
+    let res = srv
+        .client()
+        .post(format!("{}/v1/chat/completions", srv.base))
+        .header("content-type", "application/json")
+        .header("content-type", "text/plain")
+        .header("content-encoding", "identity")
+        .header("content-encoding", "gzip")
+        .header("authorization", "Bearer client-key")
+        .header("x-api-key", "client-x-key")
+        .header("origin", "http://127.0.0.1:8000")
+        .header("cookie", "session=secret")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let event = srv.recorded_request("POST", "/v1/chat/completions");
+    assert_eq!(
+        recorded_header_names(&event),
+        vec!["accept", "content-length", "host"]
+    );
+    assert_eq!(
+        recorded_header_values(&event, "content-length"),
+        vec![event["bodyLen"].as_u64().unwrap().to_string()]
+    );
+}
+
+#[tokio::test]
+async fn spooled_rewritten_request_forwards_exact_content_length() {
+    let srv = TestServer::start(Options {
+        max_body_bytes: Some("4M".into()),
+        record_headers: true,
+        ..Default::default()
+    })
+    .await;
+    let body = serde_json::to_string(&json!({
+        "model": "A Alias",
+        "messages": [{"role": "user", "content": "p".repeat(600 * 1024)}],
+        "fakeEcho": "spool-header-ok"
+    }))
+    .unwrap();
+    let res = srv
+        .client()
+        .post(format!("{}/v1/chat/completions", srv.base))
+        .header("content-type", "application/json")
+        .header("cookie", "session=secret")
+        .header("x-forwarded-for", "203.0.113.9")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let value: Value = res.json().await.unwrap();
+    assert_eq!(value["servedModel"], "owner/Model-A");
+    assert_eq!(value["echo"], "spool-header-ok");
+
+    let event = srv.recorded_request("POST", "/v1/chat/completions");
+    assert_eq!(
+        recorded_header_names(&event),
+        vec!["accept", "content-length", "content-type", "host"]
+    );
+    let forwarded_len = event["bodyLen"].as_u64().unwrap();
+    assert_ne!(forwarded_len as usize, body.len());
+    assert_eq!(
+        recorded_header_values(&event, "content-length"),
+        vec![forwarded_len.to_string()]
+    );
+    assert_eq!(
+        recorded_header_values(&event, "content-type"),
+        vec!["application/json"]
+    );
+}
+
+#[tokio::test]
+async fn forwarded_response_routes_use_same_header_allowlist() {
+    let opts = Options {
+        splash_api_key: Some("internal-secret".into()),
+        record_headers: true,
+        ..Default::default()
+    };
+    let srv = TestServer::start(opts).await;
+    for method in ["GET", "DELETE"] {
+        let res = srv
+            .client()
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                format!("{}/v1/responses/resp_test", srv.base),
+            )
+            .header("authorization", "Bearer client-key")
+            .header("x-api-key", "client-x-key")
+            .header("origin", "http://127.0.0.1:8000")
+            .header("cookie", "session=secret")
+            .header("x-forwarded-for", "203.0.113.9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        let event = srv.recorded_request(method, "/v1/responses/resp_test");
+        assert_eq!(
+            recorded_header_names(&event),
+            vec!["accept", "authorization", "content-length", "host"]
+        );
+        assert_eq!(
+            recorded_header_values(&event, "authorization"),
+            vec!["Bearer internal-secret"]
+        );
+        assert_eq!(recorded_header_values(&event, "content-length"), vec!["0"]);
+    }
 }
 
 #[tokio::test]

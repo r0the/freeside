@@ -127,9 +127,13 @@ key.
 | Everything else | `404` (OpenAI error format). |
 
 The API is deliberately limited to OpenAI routes; Anthropic routes
-(`/v1/messages*`) do not exist. Client headers `Authorization` and `x-api-key`
-are **never** forwarded to Splash – only the configured internal
-`splash.apiKey` is sent toward Splash.
+(`/v1/messages*`) do not exist. Client request headers are filtered through an
+explicit allowlist: only `Content-Type` and `Content-Encoding` are forwarded,
+while Freeside generates `Host`, the final `Content-Length` and (only when
+configured) `Authorization: Bearer <splash.apiKey>`. Client `Authorization`,
+`x-api-key`, `Origin`, `Cookie`, `X-Forwarded-*` and all other headers are
+**never** forwarded to Splash. See
+[docs/header-forwarding.md](docs/header-forwarding.md).
 
 ## Behavior
 
@@ -171,6 +175,11 @@ are **never** forwarded to Splash – only the configured internal
   alias rewrites performed incrementally. Responses are always streamed;
   non-SSE JSON model renaming, SSE line rewriting and usage/metrics observation
   are incremental and bounded. No live-tail upload streaming (Stage 2).
+- **Header hygiene:** Outbound requests use an explicit client-header
+  allowlist (`Content-Type`, `Content-Encoding`, single value each) and
+  Freeside-managed framing/auth headers. All other client headers, including
+  `Origin`, `Cookie`, forwarding headers and credentials, are dropped. See
+  [docs/header-forwarding.md](docs/header-forwarding.md).
 - **Robustness:** If the running Splash instance exits unexpectedly, Freeside
   marks the phase as failed, clears the current model, and the next request
   starts the model again. Orphaned Splash processes from the state file are
