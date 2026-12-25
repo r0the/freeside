@@ -14,8 +14,10 @@
 //! - The 90-day retention is enforced continuously: in-memory day buckets are
 //!   pruned and `stats.jsonl` is compacted atomically (temp file + rename) by
 //!   the writer task — not only at startup.
-//! - The public JSON shapes of `/status` and `/v1/proxy/stats` are unchanged;
-//!   [`summarize_records`] remains only as a test/verification reference.
+//! - The public JSON shapes of `/status` and `/v1/proxy/stats` are unchanged,
+//!   except that the `succeeded`/`failed`/`aborted` outcome counters were
+//!   removed from the stats JSON; [`summarize_records`] remains only as a
+//!   test/verification reference.
 //! - `modelStarts`/history stays a bounded ring buffer in `RouterState` and
 //!   is deliberately not part of this module.
 
@@ -76,9 +78,6 @@ pub struct StatRecord {
 pub struct Counter {
     pub total: u64,
     pub finished: u64,
-    pub succeeded: u64,
-    pub failed: u64,
-    pub aborted: u64,
     pub total_duration_ms: f64,
     pub min_duration_ms: Option<f64>,
     pub max_duration_ms: Option<f64>,
@@ -88,20 +87,9 @@ pub struct Counter {
 }
 
 impl Counter {
-    pub fn finish(
-        &mut self,
-        outcome: &str,
-        duration_ms: f64,
-        status_code: Option<u16>,
-        finished_at: &str,
-    ) {
+    pub fn finish(&mut self, duration_ms: f64, status_code: Option<u16>, finished_at: &str) {
         self.finished += 1;
         self.total_duration_ms += duration_ms;
-        match outcome {
-            "ok" => self.succeeded += 1,
-            "aborted" => self.aborted += 1,
-            _ => self.failed += 1,
-        }
         self.min_duration_ms = Some(match self.min_duration_ms {
             Some(v) => v.min(duration_ms),
             None => duration_ms,
@@ -119,9 +107,6 @@ impl Counter {
         json!({
             "total": self.total,
             "finished": self.finished,
-            "succeeded": self.succeeded,
-            "failed": self.failed,
-            "aborted": self.aborted,
             "avgDurationMs": if self.finished > 0 { Some((self.total_duration_ms / self.finished as f64).round() as i64) } else { None },
             "minDurationMs": self.min_duration_ms,
             "maxDurationMs": self.max_duration_ms,
@@ -252,9 +237,6 @@ fn bucket_day(agg: &mut Aggregates, rec: &StatRecord, ts_ms: i64) {
 #[derive(Debug)]
 struct Agg {
     requests: u64,
-    succeeded: u64,
-    failed: u64,
-    aborted: u64,
     total_duration_ms: f64,
     tokens_in: f64,
     tokens_in_count: u64,
@@ -272,9 +254,6 @@ impl Default for Agg {
     fn default() -> Self {
         Self {
             requests: 0,
-            succeeded: 0,
-            failed: 0,
-            aborted: 0,
             total_duration_ms: 0.0,
             tokens_in: 0.0,
             tokens_in_count: 0,
@@ -293,11 +272,6 @@ impl Default for Agg {
 impl Agg {
     fn add(&mut self, rec: &StatRecord) {
         self.requests += 1;
-        match rec.outcome.as_str() {
-            "ok" => self.succeeded += 1,
-            "aborted" => self.aborted += 1,
-            _ => self.failed += 1,
-        }
         self.total_duration_ms += rec.duration_ms;
         if rec.outcome != "ok" {
             return;
@@ -336,9 +310,6 @@ impl Agg {
     /// Modelle); alle Felder sind rein additiv.
     fn merge(&mut self, other: &Agg) {
         self.requests += other.requests;
-        self.succeeded += other.succeeded;
-        self.failed += other.failed;
-        self.aborted += other.aborted;
         self.total_duration_ms += other.total_duration_ms;
         self.tokens_in += other.tokens_in;
         self.tokens_in_count += other.tokens_in_count;
@@ -356,9 +327,6 @@ impl Agg {
         let round2 = |n: f64| (n * 100.0).round() / 100.0;
         json!({
             "requests": self.requests,
-            "succeeded": self.succeeded,
-            "failed": self.failed,
-            "aborted": self.aborted,
             "avgDurationMs": if self.requests > 0 { Some((self.total_duration_ms / self.requests as f64).round() as i64) } else { None },
             "tokensIn": if self.tokens_in_count > 0 { Some(self.tokens_in) } else { None },
             "tokensOut": if self.tokens_out_count > 0 { Some(self.tokens_out) } else { None },
@@ -1233,12 +1201,6 @@ mod tests {
         let (session, _) = engine.snapshot("session");
         let total = (TASKS as u64) * PER_TASK;
         assert_eq!(session["totals"]["requests"], total);
-        assert_eq!(
-            session["totals"]["succeeded"].as_u64().unwrap()
-                + session["totals"]["failed"].as_u64().unwrap()
-                + session["totals"]["aborted"].as_u64().unwrap(),
-            total
-        );
     }
 
     /// Speicher bleibt über 400 Tage Historie begrenzt (Acceptance-Kriterium 4).

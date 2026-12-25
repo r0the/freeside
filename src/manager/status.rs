@@ -169,9 +169,9 @@ impl Manager {
             };
             inner
                 .request_counts
-                .finish(outcome_kind, duration_ms, status_code, &finished_at);
+                .finish(duration_ms, status_code, &finished_at);
             if let Some(c) = inner.by_model_counts.get_mut(&rec.model) {
-                c.finish(outcome_kind, duration_ms, status_code, &finished_at);
+                c.finish(duration_ms, status_code, &finished_at);
             }
             if rec.generation && outcome_kind == "ok" {
                 let tokens_per_second = decode_tok_per_sec;
@@ -555,13 +555,13 @@ impl Manager {
         let last_switch_ms;
         let pending_switch;
         let shutting_down;
-        let active_json: Vec<Value>;
         let queue_json: Vec<Value>;
         let active_count: usize;
         let memory_samples: Vec<Value>;
         let downloads: Vec<Value>;
         let loading_progress: Option<Value>;
         let availability_json: Vec<Value>;
+        let active_json: Vec<Value>;
         {
             let inner = self.inner.lock().await;
             let now = Instant::now();

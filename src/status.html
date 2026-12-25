@@ -139,7 +139,9 @@
   tbody tr:last-child td { border-bottom: 0; }
   tr.total-row td { font-weight: 650; background: var(--panel-2); }
   tr.active-model td { background: var(--accent-soft); }
-  #overall-stats table { min-width: 1040px; }
+  #overall-stats table { min-width: 820px; }
+  details > summary { cursor: pointer; font-weight: 650; }
+  .upstream-details { margin-top: 22px; }
   #overall-stats td.wrap { min-width: 120px; overflow-wrap: normal; word-break: normal; }
   .queued { margin-top: 12px; padding: 9px 12px; border-radius: 10px; background: var(--warn-soft); color: var(--warn); font-size: 12.5px; }
   .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; }
@@ -188,7 +190,7 @@
 <header>
   <div>
     <h1>Freeside</h1>
-    <p class="subtitle">Status · <span id="listen">–</span> · <span id="version">–</span></p>
+    <p class="subtitle">Status · <span id="version">–</span></p>
   </div>
   <div class="header-right">
     <span id="phase" class="badge">–</span>
@@ -231,18 +233,20 @@
     <div class="panel-head" style="margin-top: 18px; margin-bottom: 0">
       <h3 style="margin: 0">By model</h3>
       <div class="range-tabs" id="range-tabs">
-        <button type="button" data-range="session">Session</button>
-        <button type="button" data-range="all" class="active">All time</button>
+        <button type="button" data-range="session" class="active">Current session</button>
         <button type="button" data-range="day">Day</button>
         <button type="button" data-range="week">Week</button>
         <button type="button" data-range="month">Month</button>
+        <button type="button" data-range="all">All time</button>
       </div>
     </div>
     <div id="overall-stats" style="margin-top: 10px"></div>
     <h3>Recent model starts</h3>
     <div id="model-history"></div>
-    <h3>Splash engine</h3>
-    <div id="upstream-stats"></div>
+    <details class="upstream-details">
+      <summary>Splash engine</summary>
+      <div id="upstream-stats" style="margin-top: 10px"></div>
+    </details>
   </section>
 
   <section class="panel">
@@ -270,7 +274,7 @@
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[ch]));
 
-  let overallRange = 'all';
+  let overallRange = 'session';
 
   function fmtDuration(ms) {
     if (ms === null || ms === undefined || !Number.isFinite(Number(ms))) return '–';
@@ -418,7 +422,7 @@
       downloading: 'Downloading',
       finalizing: 'Finalizing',
       cancelling: 'Cancelling',
-      failed: 'Failed',
+      failed: 'Error',
     })[state] || state || 'Unknown';
   }
 
@@ -478,11 +482,10 @@
       return;
     }
     el.innerHTML = `<div class="table-wrap"><table>
-      <thead><tr><th>State</th><th>Local</th><th>Name</th><th>Upstream ID</th><th>LoRA adapter</th></tr></thead>
+      <thead><tr><th>State</th><th>Local</th><th>Name</th><th>Upstream ID</th></tr></thead>
       <tbody>${models.map((m) => {
         const badges = [];
         if (m.active) badges.push(badge('Active', 'ok'));
-        if (m.current && !m.active) badges.push(badge('Current', 'accent'));
         if (m.default) badges.push(badge('Default', 'accent'));
         if (m.configured === false) badges.push(badge('Unconfigured', 'warn'));
         const lora = typeof m.lora === 'string' && m.lora ? m.lora : null;
@@ -490,9 +493,8 @@
         return `<tr class="${m.current ? 'active-model' : ''}">
           <td>${badge(modelStateLabel(m.state), modelStateClass(m.state))}</td>
           ${renderLocalCell(m, canControl, anyDownloading)}
-          <td class="wrap"><strong>${esc(m.name || m.id)}</strong> ${badges.join(' ')}</td>
+          <td class="wrap"><strong>${esc(m.name || m.id)}</strong> ${badges.join(' ')}${lora ? `<br><span class="muted"><code title="${esc(lora)}">${esc(loraName)}</code></span>` : ''}</td>
           <td class="wrap"><code>${esc(m.id || '–')}</code></td>
-          <td class="wrap">${lora ? `<code title="${esc(lora)}">${esc(loraName)}</code>` : '–'}</td>
         </tr>`;
       }).join('')}</tbody>
     </table></div>`;
@@ -506,25 +508,19 @@
       $('active-requests').innerHTML = '<div class="empty">No active queries.</div>';
     } else {
       $('active-requests').innerHTML = `<div class="table-wrap"><table>
-        <thead><tr><th>Request</th><th>Method</th><th>Path</th><th class="num">Input size</th><th class="num">Cached</th><th>Effort</th><th>Client</th><th>Start</th><th class="num">Duration</th></tr></thead>
+        <thead><tr><th>Request</th><th>Path</th><th class="num">Tokens In</th><th class="num">Cached</th><th>Effort</th><th class="num">Duration</th></tr></thead>
         <tbody>${active.map((r) => {
           const startedMs = Date.parse(r.startedAt);
           const duration = Number.isFinite(startedMs) ? Math.max(r.durationMs || 0, now - startedMs) : (r.durationMs || 0);
           const splashNo = r.splashRequest ?? null;
           const requestNo = splashNo !== null ? `#${splashNo}` : (r.id != null ? `#${r.id}` : '–');
-          const proxyNo = splashNo !== null && r.id != null && r.id !== splashNo
-            ? `<br><span class="muted">Proxy #${esc(r.id)}</span>`
-            : '';
           const effort = typeof r.effort === 'string' && r.effort && r.effort !== 'absent' ? r.effort : '–';
           return `<tr>
-            <td>${esc(requestNo)}${proxyNo}</td>
-            <td>${esc(r.method || '–')}</td>
+            <td>${esc(requestNo)}</td>
             <td class="wrap"><code>${esc(r.path || '/')}</code></td>
             <td class="num">${esc(fmtTokens(r.tokensIn))}</td>
             <td class="num">${esc(fmtTokens(r.cachedTokens))}</td>
             <td>${esc(effort)}</td>
-            <td>${esc(r.client || '–')}</td>
-            <td>${esc(fmtClock(r.startedAt))}</td>
             <td class="num">${esc(fmtDuration(duration))}</td>
           </tr>`;
         }).join('')}</tbody>
@@ -544,9 +540,6 @@
     const row = (name, c, cls = '') => `<tr class="${cls}">
       <td class="wrap">${esc(name)}</td>
       <td class="num">${esc(c.requests ?? 0)}</td>
-      <td class="num">${esc(c.succeeded ?? 0)}</td>
-      <td class="num">${esc(c.failed ?? 0)}</td>
-      <td class="num">${esc(c.aborted ?? 0)}</td>
       <td class="num">${esc(fmtTokens(c.tokensIn))}</td>
       <td class="num">${esc(fmtTokens(c.tokensOut))}</td>
       <td class="num">${esc(fmtDuration(c.ttftAvgMs))}</td>
@@ -558,8 +551,8 @@
     if (agg.totals) rows.push(row('Total', agg.totals, 'total-row'));
     el.innerHTML = `<div class="table-wrap"><table>
       <thead><tr>
-        <th>Model</th><th class="num">Requests</th><th class="num">OK</th><th class="num">Failed</th><th class="num">Aborted</th>
-        <th class="num">Tokens In</th><th class="num">Tokens Out</th><th class="num">TTFT Ø</th>
+        <th>Model</th><th class="num">Requests</th><th class="num">Tokens In</th>
+        <th class="num">Tokens Out</th><th class="num">TTFT Ø</th>
         <th class="num">Prefill tok/s</th><th class="num">Decode tok/s</th><th class="num">Avg duration</th>
       </tr></thead>
       <tbody>${rows.join('')}</tbody>
@@ -568,33 +561,26 @@
 
   function renderStats(p) {
     const stats = p.stats || {};
-    const r = stats.requests || {};
     const g = stats.lastGeneration;
     const sess = (stats.session && stats.session.totals) || {};
     const cards = [];
     const add = (label, value, hint = '') => {
       cards.push(`<div class="stat"><div class="stat-label">${esc(label)}</div><div class="stat-value">${esc(value)}</div>${hint ? `<div class="stat-hint">${esc(hint)}</div>` : ''}</div>`);
     };
-    add('Proxy uptime', fmtDuration(p.uptimeMs), p.proxyStartedAt ? `since ${fmtDateTime(p.proxyStartedAt)}` : '');
-    add('Total requests', String(r.total ?? 0), `${r.finished ?? 0} finished`);
-    add('Succeeded', String(r.succeeded ?? 0));
-    add('Failed', String(r.failed ?? 0), r.lastStatusCode != null ? `last status ${r.lastStatusCode}` : '');
-    add('Aborted', String(r.aborted ?? 0));
-    add('Last response time', fmtDuration(r.lastDurationMs));
-    add('Avg response time', fmtDuration(r.avgDurationMs));
-    add('Min / Max', `${fmtDuration(r.minDurationMs)} / ${fmtDuration(r.maxDurationMs)}`);
-    add('Model start', fmtDuration(p.lastSwitchMs));
+    add('Requests (session)', String(sess.requests ?? 0));
     add('Tokens in / out (session)', `${fmtTokens(sess.tokensIn)} / ${fmtTokens(sess.tokensOut)}`);
     add('TTFT avg (session)', fmtDuration(sess.ttftAvgMs));
-    add('Prefill avg (session)', fmtRate(sess.prefillTokPerSec));
     add('Decode avg (session)', fmtRate(sess.decodeTokPerSec));
     if (g) {
-      add('TTFT (last)', fmtDuration(g.ttftMs));
-      add('Decode (last)', g.tokensPerSecond != null ? `${Number(g.tokensPerSecond).toFixed(1)} tok/s` : '–');
-      add('Tokens in/out (last)', `${g.inputTokens ?? '–'} / ${g.outputTokens ?? '–'}`, g.cachedTokens != null ? `${g.cachedTokens} cached` : '');
+      const parts = [];
+      if (g.ttftMs != null) parts.push(`${fmtDuration(g.ttftMs)} TTFT`);
+      if (g.tokensPerSecond != null) parts.push(`${Number(g.tokensPerSecond).toFixed(1)} tok/s`);
+      parts.push(`${g.inputTokens ?? '–'} / ${g.outputTokens ?? '–'} tokens`);
+      add('Last generation', fmtDuration(g.durationMs), parts.join(' · '));
     } else {
       add('Last generation', '–', 'none completed yet');
     }
+    add('Uptime', fmtDuration(p.uptimeMs), p.proxyStartedAt ? `since ${fmtDateTime(p.proxyStartedAt)}` : '');
     $('stats-grid').innerHTML = cards.join('');
 
     const isSession = overallRange === 'session';
@@ -604,7 +590,7 @@
       isSession ? 'No requests in this session yet.' : 'No requests in the selected period.',
     );
 
-    const starts = Array.isArray(stats.modelStarts) ? stats.modelStarts : [];
+    const starts = (Array.isArray(stats.modelStarts) ? stats.modelStarts : []).slice(0, 3);
     if (!starts.length) {
       $('model-history').innerHTML = '<div class="empty">No model starts yet.</div>';
     } else {
@@ -613,7 +599,7 @@
         <tbody>${starts.map((m) => {
           const ok = m.outcome === 'ready';
           const notAvailable = m.outcome === 'not_available';
-          const label = ok ? 'Ready' : (notAvailable ? 'Not downloaded' : 'Failed');
+          const label = ok ? 'Ready' : (notAvailable ? 'Not downloaded' : 'Error');
           return `<tr>
             <td>${esc(fmtDateTime(m.startedAt))}</td>
             <td class="wrap">${esc(m.model || '–')}</td>
@@ -640,8 +626,6 @@
     if (req && typeof req === 'object') {
       add('Submitted to Splash', req.submitted);
       add('Completed by Splash', req.completed);
-      add('Failed in Splash', req.failed);
-      add('Cancelled in Splash', req.cancelled);
       add('Splash timeouts', req.timed_out);
     }
     const m = u.metrics;
@@ -701,8 +685,6 @@
     const splashOther = Math.max(0, current - kv);
     const proxy = num(latest.proxyRssBytes) ?? 0;
     const physical = num(latest.physicalMemoryBytes) ?? 0;
-    const peak = num(latest.peakBytes);
-    const recommended = num(latest.recommendedMaxBytes) ?? 0;
     const host = latest.host && typeof latest.host === 'object' ? latest.host : null;
     const hostReady = Boolean(host) && physical > 0 &&
       [host.freeBytes, host.wiredBytes, host.compressedBytes, host.fileBackedBytes].every((v) => num(v) !== null);
@@ -751,9 +733,9 @@
         <span class="memory-value" title="${esc(`${Math.round(seg.value)} Bytes`)}">${esc(fmtMemoryBytes(seg.value))}</span>
       </div>`).join('');
     const meta = [];
-    if (latest.memoryPressure) meta.push(`<span>Memory pressure <strong>${esc(latest.memoryPressure)}</strong></span>`);
-    if (hostReady) meta.push(`<span>File cache <strong>${esc(fmtMemoryBytes(host.fileBackedBytes))}</strong></span>`);
-    if (recommended > 0) meta.push(`<span>Budget <strong>${esc(fmtMemoryBytes(recommended))}</strong></span>`);
+    if (latest.memoryPressure && String(latest.memoryPressure).toLowerCase() !== 'normal') {
+      meta.push(`<span>Memory pressure <strong>${esc(latest.memoryPressure)}</strong></span>`);
+    }
     const totalValue = physical > 0 ? physical : used;
     el.innerHTML = `<div class="memory-view">
       <div class="memory-bar" role="img" aria-label="${esc(`Memory usage: ${segments.map((s) => `${s.label} ${fmtMemoryBytes(s.value)}`).join(', ')}`)}">${bar}</div>
@@ -813,12 +795,11 @@
     const p = data.proxy || {};
     const u = data.upstream;
     const now = Date.now();
-    $('listen').textContent = p.listen || '–';
     $('version').textContent = p.version ? `v${p.version}` : '–';
     const phase = $('phase');
     phase.textContent = phaseLabel(p.phase);
     phase.className = `badge ${phaseClass(p.phase)}`;
-    $('updated').textContent = `Updated ${fmtClock(new Date(now).toISOString())} · Uptime ${fmtDuration(p.uptimeMs)}`;
+    $('updated').textContent = `Updated ${fmtClock(new Date(now).toISOString())}`;
     const banner = $('banner');
     if (p.error) {
       banner.textContent = p.error;
