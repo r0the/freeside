@@ -105,7 +105,7 @@ key.
 | `POST /v1/responses` | Same as `/v1/chat/completions` for the Responses API. |
 | `GET /v1/models` | Configured models/aliases plus live metadata of the loaded model. |
 | `GET /v1/models/{id}` | Single model entry (ID or alias, URL-encoded). |
-| `POST /v1/proxy/switch` | Body `{"model":"…"}` or empty for `defaultModel`: preload/switch the model. |
+| `POST /v1/proxy/switch` | Requires header `X-Freeside-Action: switch`; body `{"model":"…"}` or empty for `defaultModel`: preload/switch the model. |
 | `POST /v1/proxy/download` | Requires header `X-Freeside-Action: download`; body `{"model":"…"}`: start a model download/preparation in a separate process. |
 | `POST /v1/proxy/download/cancel` | Requires header `X-Freeside-Action: cancel`; body `{"model":"…"}`: cancel a running download; partial cache data is kept. |
 | `GET /v1/responses/{id}` | Forwarded to the running Splash instance. |

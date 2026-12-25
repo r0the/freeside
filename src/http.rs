@@ -390,6 +390,24 @@ async fn handle_inner(
     }
 
     if path == "/v1/proxy/switch" && method == Method::POST {
+        if !allow_control {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "model control is disabled on this listener",
+            ));
+        }
+        let action = headers
+            .get("x-freeside-action")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if action != "switch" {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "missing X-Freeside-Action header",
+            ));
+        }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
         let body_bytes = read_body(body, limit).await?;
         let payload: Value = if body_bytes.is_empty() {

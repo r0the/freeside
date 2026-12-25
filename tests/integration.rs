@@ -146,6 +146,7 @@ impl TestServer {
     async fn switch(&self, model: &str) -> reqwest::Response {
         self.client
             .post(format!("{}/v1/proxy/switch", self.base))
+            .header("x-freeside-action", "switch")
             .json(&json!({"model": model}))
             .send()
             .await
@@ -244,6 +245,16 @@ async fn switch_and_streaming() {
     let srv = TestServer::start(Options::default()).await;
     let res = srv.chat("a", json!({})).await;
     assert_eq!(res.status(), 200);
+
+    // Control routes reject requests without the action header.
+    let res = srv
+        .client()
+        .post(format!("{}/v1/proxy/switch", srv.base))
+        .json(&json!({"model": "b"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
 
     let res = srv.switch("b").await;
     assert_eq!(res.status(), 200);
@@ -517,6 +528,24 @@ async fn wireguard_allowlist_allows_listed_source() {
         .await
         .unwrap();
     assert_eq!(res.status(), 403);
+    let res = srv
+        .client()
+        .post(format!("{wg}/v1/proxy/download"))
+        .header("x-freeside-action", "download")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 202);
+    let res = srv
+        .client()
+        .post(format!("{wg}/v1/proxy/download/cancel"))
+        .header("x-freeside-action", "cancel")
+        .json(&json!({"model": "Model-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 202);
     let status: Value = srv
         .client()
         .get(format!("{wg}/status?format=json"))

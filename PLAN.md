@@ -143,8 +143,10 @@ sessions, API keys), admin web interface.
 - The WireGuard listener is disabled by default and only starts when enabled
   in the configuration and the allowlist is set.
 - The status page is reachable on both listeners (without login) because
-  both networks are trusted. Model control writes are initially local only
-  via CLI/status page.
+  both networks are trusted. Model control writes (switch, download, cancel)
+  are available on both listeners; they require an `X-Freeside-Action` header
+  to protect them against cross-site form requests. The allowlist remains the
+  only network-level access control.
 
 ### Route matrix
 
