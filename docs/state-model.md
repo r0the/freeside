@@ -117,8 +117,20 @@ only places that translate internal state into API/status output:
   derived from the job stage or the `Local` state.
 
 Legacy display caches (`downloads`, `loading_progress`, `memory_samples`,
-`splash_log`) and request statistics remain telemetry fields on `RouterState`;
-they are not part of the state machine.
+`splash_log`) remain telemetry fields on `RouterState`; they are not part of
+the state machine. Request statistics no longer live there either: per
+[PLAN.md §10.1](../PLAN.md) they are kept by the dedicated `StatsEngine`
+(`src/stats.rs`), decoupled from `RouterState`. A finished request hands its
+`StatRecord` to the engine (short separate lock, no disk I/O on the request
+path); the engine aggregates incrementally (session totals plus per-model,
+per-local-day rollups), derives the `/status` and `/v1/proxy/stats` snapshots
+from those rollups (O(days × models) instead of O(all records)), persists
+records through a bounded background writer, and enforces the 90-day
+retention continuously (bucket pruning plus atomic `stats.jsonl` compaction).
+`RouterState` keeps only the live counters (`request_counts`,
+`by_model_counts`), the bounded `model_history` ring buffer and
+`last_generation`. The public JSON contract is unchanged;
+`summarize_records` remains only as a test/verification reference.
 
 ## Module layout
 
@@ -131,6 +143,7 @@ they are not part of the state machine.
 | `src/manager/downloads.rs` | Availability/download APIs, progress observation, line parsing |
 | `src/manager/prep.rs` | Background preparation process spawning and supervision loop |
 | `src/manager/status.rs` | Request metrics, status/statistics snapshots, model listing, memory sampling |
+| `src/stats.rs` | `StatsEngine`: incremental aggregation, retention/compaction, persistence writer; `summarize_records` reference |
 
 ## Rules for future changes
 

@@ -429,7 +429,7 @@ async fn switch_and_streaming() {
         .await
         .unwrap();
     let stats: Value = res.json().await.unwrap();
-    assert!(stats["session"]["totals"]["succeeded"].as_u64().unwrap() >= 3);
+    assert!(stats["session"]["totals"]["requests"].as_u64().unwrap() >= 3);
 }
 
 #[tokio::test]
@@ -1497,7 +1497,7 @@ async fn large_response_is_streamed_with_rewrite_and_metrics() {
             .await
             .unwrap();
         let session = &status["proxy"]["stats"]["session"]["totals"];
-        if session["succeeded"].as_u64().unwrap_or(0) >= 1 {
+        if session["requests"].as_u64().unwrap_or(0) >= 1 {
             assert_eq!(session["tokensIn"], 12.0);
             assert_eq!(session["tokensOut"], 3.0);
             let last = &status["proxy"]["stats"]["lastGeneration"];

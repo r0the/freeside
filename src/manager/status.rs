@@ -1,7 +1,7 @@
 use super::Manager;
 use super::state::{ActiveRequest, Local, MetricsPatch, Phase, RouterState};
 use crate::splash_output::{self, SplashEvent, SplashLine};
-use crate::stats::{StatRecord, now_iso, summarize_records};
+use crate::stats::{StatRecord, now_iso};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
@@ -35,6 +35,7 @@ impl Manager {
         streaming: bool,
         queue_wait_ms: Option<f64>,
         generation: bool,
+        estimated_prompt_tokens: Option<u64>,
     ) -> u64 {
         let mut inner = self.inner.lock().await;
         let id = inner.next_request_id;
@@ -60,6 +61,7 @@ impl Manager {
                 generation,
                 started_at: now_iso(),
                 started_ms: Instant::now(),
+                estimated_prompt_tokens,
                 tokens_in: None,
                 tokens_out: None,
                 cached_tokens: None,
@@ -169,12 +171,10 @@ impl Manager {
             };
             inner
                 .request_counts
-                .finish(outcome_kind, duration_ms, status_code, &finished_at);
+                .finish(duration_ms, status_code, &finished_at);
             if let Some(c) = inner.by_model_counts.get_mut(&rec.model) {
-                c.finish(outcome_kind, duration_ms, status_code, &finished_at);
+                c.finish(duration_ms, status_code, &finished_at);
             }
-            inner.session_records.push(stats_record.clone());
-            inner.stats_store.append(&stats_record);
             if rec.generation && outcome_kind == "ok" {
                 let tokens_per_second = decode_tok_per_sec;
                 inner.last_generation = Some(json!({
@@ -194,6 +194,10 @@ impl Manager {
             let model_key = rec.model.clone();
             (rec, stats_record, duration_ms, model_key)
         };
+        // Übergabe an die dedizierte Statistik-Komponente: kurze separate
+        // Lock, keine Dateisystem-I/O auf dem Request-Pfad; die Persistenz
+        // übernimmt der Hintergrund-Writer (volle Queue verwirft mit Warnung).
+        self.stats.record(&stats_record);
         let mut fields = Map::new();
         fields.insert("requestId".into(), json!(id));
         fields.insert("model".into(), json!(model_key));
@@ -300,34 +304,44 @@ impl Manager {
     }
 
     pub async fn stats_snapshot(&self, range: &str) -> Value {
-        let inner = self.inner.lock().await;
-        let mut by_model = Map::new();
-        for (name, counter) in &inner.by_model_counts {
-            by_model.insert(name.clone(), counter.to_json());
-        }
-        let session = summarize_records(&inner.session_records, "session", None);
-        let overall = inner.stats_store.summarize(range);
-        let history: Vec<Value> = inner
-            .model_history
-            .iter()
-            .rev()
-            .map(|h| {
-                json!({
-                    "model": self.cfg.models[h.model_key].name,
-                    "upstreamModel": self.cfg.models[h.model_key].id,
-                    "startedAt": h.started_at,
-                    "readyAt": h.ready_at,
-                    "durationMs": h.duration_ms,
-                    "outcome": h.outcome,
-                    "error": h.error,
+        let (requests, by_model, last_generation, model_starts) = {
+            let inner = self.inner.lock().await;
+            let mut by_model = Map::new();
+            for (name, counter) in &inner.by_model_counts {
+                by_model.insert(name.clone(), counter.to_json());
+            }
+            let history: Vec<Value> = inner
+                .model_history
+                .iter()
+                .rev()
+                .map(|h| {
+                    json!({
+                        "model": self.cfg.models[h.model_key].name,
+                        "upstreamModel": self.cfg.models[h.model_key].id,
+                        "startedAt": h.started_at,
+                        "readyAt": h.ready_at,
+                        "durationMs": h.duration_ms,
+                        "outcome": h.outcome,
+                        "error": h.error,
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            (
+                inner.request_counts.to_json(),
+                Value::Object(by_model),
+                inner.last_generation.clone(),
+                history,
+            )
+        };
+        // Session/Overall werden aus den Inkrement-Rollups der StatsEngine
+        // abgeleitet: O(Tage × Modelle), unabhängig von der Gesamtnutzeranzahl
+        // und ohne Scan aller Records unter der RouterState-Lock.
+        let (session, overall) = self.stats.snapshot(range);
         json!({
-            "requests": inner.request_counts.to_json(),
-            "byModel": Value::Object(by_model),
-            "lastGeneration": inner.last_generation,
-            "modelStarts": history,
+            "requests": requests,
+            "byModel": by_model,
+            "lastGeneration": last_generation,
+            "modelStarts": model_starts,
             "session": session,
             "overall": overall,
         })
@@ -543,36 +557,18 @@ impl Manager {
         let last_switch_ms;
         let pending_switch;
         let shutting_down;
-        let active_json: Vec<Value>;
         let queue_json: Vec<Value>;
         let active_count: usize;
         let memory_samples: Vec<Value>;
         let downloads: Vec<Value>;
         let loading_progress: Option<Value>;
         let availability_json: Vec<Value>;
+        let active_records: Vec<ActiveRequest>;
         {
             let inner = self.inner.lock().await;
-            let now = Instant::now();
-            active_json = inner
-                .active
-                .values()
-                .map(|r| {
-                    json!({
-                        "id": r.id,
-                        "splashRequest": r.splash_request,
-                        "method": r.method,
-                        "path": r.path,
-                        "model": r.model,
-                        "upstreamModel": r.upstream_model,
-                        "client": r.client,
-                        "startedAt": r.started_at,
-                        "durationMs": now.duration_since(r.started_ms).as_millis() as u64,
-                        "tokensIn": r.tokens_in,
-                        "cachedTokens": r.cached_tokens,
-                        "effort": r.effort,
-                    })
-                })
-                .collect();
+            // Klonen, statt die Prefill-Schätzung unter dem State-Lock zu
+            // rechnen: die Rate kommt aus der dedizierten StatsEngine.
+            active_records = inner.active.values().cloned().collect();
             active_count = inner.active.len();
             let queue = self.queue.lock().await;
             let mut groups: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -608,6 +604,42 @@ impl Manager {
                 .map(|k| inner.model_availability_json(k))
                 .collect();
         }
+        let now = Instant::now();
+        let active_json: Vec<Value> = active_records
+            .iter()
+            .map(|r| {
+                let elapsed_ms = now.duration_since(r.started_ms).as_secs_f64() * 1000.0;
+                let prefill = if r.streaming {
+                    let rate = self.stats.prefill_rate_for_model(&r.model);
+                    estimate_prefill(r, elapsed_ms, rate)
+                } else {
+                    PrefillEstimate::not_streaming()
+                };
+                json!({
+                    "id": r.id,
+                    "splashRequest": r.splash_request,
+                    "method": r.method,
+                    "path": r.path,
+                    "model": r.model,
+                    "upstreamModel": r.upstream_model,
+                    "client": r.client,
+                    "startedAt": r.started_at,
+                    "durationMs": elapsed_ms as u64,
+                    "tokensIn": r.tokens_in,
+                    "cachedTokens": r.cached_tokens,
+                    "ttftMs": r.ttft_ms,
+                    "streaming": r.streaming,
+                    "effort": r.effort,
+                    "prefillPercent": prefill.percent,
+                    "prefillStage": prefill.stage,
+                    "prefillContextTokens": prefill.context_tokens,
+                    "prefillEstimated": prefill.estimated,
+                    "prefillTokPerSec": prefill.prefill_tok_per_sec,
+                    "prefillExpectedMs": prefill.expected_ms,
+                    "prefillEtaMs": prefill.eta_ms,
+                })
+            })
+            .collect();
         let recent_output: Vec<Value> = {
             let log = self.splash_log_snapshot(0, 50).await;
             log.get("lines")
@@ -706,6 +738,88 @@ impl Manager {
             "stats": stats,
             "splashLog": self.splash_log_snapshot(0, 200).await,
         })
+    }
+}
+
+/// Prefill-Fortschritt eines aktiven Streaming-Requests, geschätzt aus
+/// Kontextgröße und historischer Prefill-Rate des Modells (StatsEngine).
+/// Splash meldet keinen Prefill-Verlauf, daher ist der Balken eine
+/// Erwartungswert-Schätzung: `elapsed / expected` gedeckelt auf 95 %, bis
+/// das erste Token ankommt (`ttft_ms` gesetzt -> `decoding`, 100 %).
+/// Ohne Kontextgröße oder ohne Rate ist `percent` `None` (unbestimmt).
+#[derive(Debug, Clone, PartialEq)]
+struct PrefillEstimate {
+    percent: Option<f64>,
+    stage: &'static str,
+    context_tokens: Option<f64>,
+    estimated: bool,
+    prefill_tok_per_sec: Option<f64>,
+    expected_ms: Option<f64>,
+    eta_ms: Option<f64>,
+}
+
+impl PrefillEstimate {
+    fn not_streaming() -> Self {
+        Self {
+            percent: None,
+            stage: "not_streaming",
+            context_tokens: None,
+            estimated: false,
+            prefill_tok_per_sec: None,
+            expected_ms: None,
+            eta_ms: None,
+        }
+    }
+}
+
+fn estimate_prefill(
+    r: &ActiveRequest,
+    elapsed_ms: f64,
+    prefill_tok_per_sec: Option<f64>,
+) -> PrefillEstimate {
+    let (context_tokens, estimated) = match r.tokens_in {
+        Some(t) => (Some(t), false),
+        None => (r.estimated_prompt_tokens.map(|t| t as f64), true),
+    };
+    let base = PrefillEstimate {
+        percent: None,
+        stage: "prefilling",
+        context_tokens,
+        estimated,
+        prefill_tok_per_sec,
+        expected_ms: None,
+        eta_ms: None,
+    };
+    if r.ttft_ms.is_some() {
+        return PrefillEstimate {
+            percent: Some(100.0),
+            stage: "decoding",
+            ..base
+        };
+    }
+    let Some(context) = context_tokens else {
+        return base;
+    };
+    // Cached Tokens brauchen kein Prefill (KV-Cache); wie in `finish_request`
+    // zählt nur der uncached Anteil.
+    let uncached = (context - r.cached_tokens.unwrap_or(0.0)).max(0.0);
+    if uncached <= 0.0 {
+        return PrefillEstimate {
+            percent: Some(100.0),
+            expected_ms: Some(0.0),
+            eta_ms: Some(0.0),
+            ..base
+        };
+    }
+    let Some(rate) = prefill_tok_per_sec.filter(|v| *v > 0.0) else {
+        return base;
+    };
+    let expected_ms = uncached / rate * 1000.0;
+    PrefillEstimate {
+        percent: Some((elapsed_ms / expected_ms * 100.0).clamp(0.0, 95.0)),
+        expected_ms: Some(expected_ms),
+        eta_ms: Some((expected_ms - elapsed_ms).max(0.0)),
+        ..base
     }
 }
 
@@ -814,5 +928,85 @@ pub(super) fn apply_splash_event(inner: &mut RouterState, event: &SplashEvent) {
             inner.loading_progress = None;
         }
         SplashEvent::Loading { .. } | SplashEvent::MissingModel => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active(streaming: bool) -> ActiveRequest {
+        ActiveRequest {
+            id: 1,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            model: "M".into(),
+            upstream_model: "owner/M".into(),
+            client: None,
+            streaming,
+            queue_wait_ms: None,
+            generation: true,
+            started_at: String::new(),
+            started_ms: Instant::now(),
+            estimated_prompt_tokens: Some(4000),
+            tokens_in: None,
+            tokens_out: None,
+            cached_tokens: None,
+            ttft_ms: None,
+            prefill_ms: None,
+            decode_ms: None,
+            decode_tok_per_sec: None,
+            splash_request: None,
+            effort: None,
+        }
+    }
+
+    #[test]
+    fn prefill_estimate_scales_with_elapsed_and_rate() {
+        // 4000 Tokens @ 2000 tok/s = 2000 ms erwartet; nach 500 ms -> 25 %.
+        let est = estimate_prefill(&active(true), 500.0, Some(2000.0));
+        assert_eq!(est.stage, "prefilling");
+        assert_eq!(est.percent, Some(25.0));
+        assert_eq!(est.context_tokens, Some(4000.0));
+        assert!(est.estimated);
+        assert_eq!(est.expected_ms, Some(2000.0));
+        assert_eq!(est.eta_ms, Some(1500.0));
+    }
+
+    #[test]
+    fn prefill_estimate_caps_at_95_until_first_token() {
+        let est = estimate_prefill(&active(true), 10_000.0, Some(2000.0));
+        assert_eq!(est.percent, Some(95.0));
+        assert_eq!(est.eta_ms, Some(0.0));
+        assert_eq!(est.stage, "prefilling");
+    }
+
+    #[test]
+    fn prefill_estimate_subtracts_cached_and_prefers_measured_tokens() {
+        let mut r = active(true);
+        r.tokens_in = Some(5000.0);
+        r.cached_tokens = Some(1000.0);
+        // Uncached 4000 @ 2000 tok/s -> 2000 ms; nach 1000 ms -> 50 %.
+        let est = estimate_prefill(&r, 1000.0, Some(2000.0));
+        assert!(!est.estimated);
+        assert_eq!(est.percent, Some(50.0));
+        assert_eq!(est.context_tokens, Some(5000.0));
+    }
+
+    #[test]
+    fn prefill_estimate_is_indeterminate_without_rate_or_context() {
+        assert_eq!(estimate_prefill(&active(true), 500.0, None).percent, None);
+        let mut r = active(true);
+        r.estimated_prompt_tokens = None;
+        assert_eq!(estimate_prefill(&r, 500.0, Some(2000.0)).percent, None);
+    }
+
+    #[test]
+    fn prefill_estimate_reports_decoding_after_first_token() {
+        let mut r = active(true);
+        r.ttft_ms = Some(123.0);
+        let est = estimate_prefill(&r, 10_000.0, Some(2000.0));
+        assert_eq!(est.stage, "decoding");
+        assert_eq!(est.percent, Some(100.0));
     }
 }

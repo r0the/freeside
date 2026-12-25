@@ -9,6 +9,20 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+### Changed
+
+- Statistics redesign (PLAN.md §10.1): request statistics are now aggregated
+  incrementally by a dedicated stats engine instead of rescanning all stored
+  records on every status poll; `/status` and `/v1/proxy/stats` snapshots no
+  longer scale with total request volume (memory is bounded by per-model
+  daily rollups plus the 90-day retention window). The 90-day retention is
+  enforced continuously — in-memory buckets are pruned and `stats.jsonl` is
+  compacted atomically — and JSONL persistence runs through a bounded
+  background writer, so request completion never waits on disk I/O under the
+  router lock. Public JSON shapes are unchanged, except that the
+  `succeeded`/`failed`/`aborted` outcome counters were removed from the
+  statistics JSON (`/status`, `/v1/proxy/stats`).
+
 ## [0.2.0] - 2026-12-25
 
 First feature-complete development release.

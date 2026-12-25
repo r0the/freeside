@@ -1,5 +1,5 @@
 use crate::splash_output::line_indicates_missing_model;
-use crate::stats::{Counter, StatRecord, StatsStore, now_iso};
+use crate::stats::{Counter, now_iso};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
@@ -331,6 +331,10 @@ pub(super) struct ActiveRequest {
     pub(super) generation: bool,
     pub(super) started_at: String,
     pub(super) started_ms: Instant,
+    /// Heuristische Kontextgröße (Body-Scan, Zeichen/4) — nur für die
+    /// Prefill-Schätzung aktiver Streaming-Requests; `tokens_in` ersetzt sie,
+    /// sobald die `usage` des Upstreams eingetroffen ist.
+    pub(super) estimated_prompt_tokens: Option<u64>,
     pub(super) tokens_in: Option<f64>,
     pub(super) tokens_out: Option<f64>,
     pub(super) cached_tokens: Option<f64>,
@@ -368,6 +372,12 @@ pub struct MetricsPatch {
 /// Einzige Wahrheit über Serving-, lokale Verfügbarkeits-, Preparation- und
 /// Lebenszyklus-Zustände. Übergänge laufen ausschließlich über die Methoden
 /// dieses Typs; Status-/API-Ansichten werden daraus abgeleitet.
+///
+/// Abgrenzung Statistik (PLAN §10.1): Request-Statistiken liegen nicht mehr
+/// hier (keine `session_records`, kein `StatsStore`); sie werden inkrementell
+/// von der dedizierten `StatsEngine` (`src/stats.rs`) geführt. Hier bleiben
+/// nur Live-Zähler (`request_counts`, `by_model_counts`), der begrenzte
+/// `model_history`-Ringpuffer und `last_generation`.
 pub(super) struct RouterState {
     pub(super) serving: Serving,
     pub(super) lifecycle: Lifecycle,
@@ -383,17 +393,15 @@ pub(super) struct RouterState {
     pub(super) by_model_counts: BTreeMap<String, Counter>,
     pub(super) model_history: VecDeque<ModelHistoryEntry>,
     pub(super) last_generation: Option<Value>,
-    pub(super) session_records: Vec<StatRecord>,
     pub(super) active: BTreeMap<u64, ActiveRequest>,
     pub(super) splash_log: SplashLog,
     pub(super) memory_samples: VecDeque<Value>,
     pub(super) downloads: BTreeMap<String, Value>,
     pub(super) loading_progress: Option<Value>,
-    pub(super) stats_store: StatsStore,
 }
 
 impl RouterState {
-    pub(super) fn new(model_count: usize, stats_store: StatsStore) -> Self {
+    pub(super) fn new(model_count: usize) -> Self {
         Self {
             serving: Serving::Idle,
             lifecycle: Lifecycle::Running,
@@ -409,13 +417,11 @@ impl RouterState {
             by_model_counts: BTreeMap::new(),
             model_history: VecDeque::new(),
             last_generation: None,
-            session_records: Vec::new(),
             active: BTreeMap::new(),
             splash_log: SplashLog::new(),
             memory_samples: VecDeque::new(),
             downloads: BTreeMap::new(),
             loading_progress: None,
-            stats_store,
         }
     }
 
@@ -656,7 +662,7 @@ mod tests {
     use super::*;
 
     fn test_state(model_count: usize) -> RouterState {
-        RouterState::new(model_count, StatsStore::load(None))
+        RouterState::new(model_count)
     }
 
     fn downloading_job(model_key: usize) -> PrepJob {
