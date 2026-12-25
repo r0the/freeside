@@ -1,8 +1,6 @@
 use super::Manager;
 use super::prep::run_prep_process;
-use super::state::{
-    ActiveDownload, AvailabilityState, DownloadProgress, ModelAvailability, Phase, PrepMode,
-};
+use super::state::{DownloadProgress, Local, PrepJob, PrepMode, PrepStage, RouterState};
 use crate::error::ApiError;
 use crate::logger::Logger;
 use crate::stats::now_iso;
@@ -15,33 +13,37 @@ use tokio::sync::oneshot;
 impl Manager {
     pub async fn model_unavailable_error(&self, model_key: usize) -> Option<ApiError> {
         let inner = self.inner.lock().await;
-        let av = inner.availability.get(model_key)?;
+        let slot = inner.models.get(model_key)?;
         let name = &self.cfg.models[model_key].name;
-        let detail = match av.state {
-            AvailabilityState::Unknown | AvailabilityState::Available => return None,
-            AvailabilityState::Checking => "Its local availability is being checked.".to_string(),
-            AvailabilityState::Missing => {
-                "It is not available locally. Start the download on the Freeside status page."
-                    .to_string()
+        let detail = if let Some(job) = inner.prep.as_ref().filter(|j| j.model == model_key) {
+            match job.stage {
+                PrepStage::Checking => "Its local availability is being checked.".to_string(),
+                PrepStage::Downloading => {
+                    let pct = job
+                        .progress
+                        .as_ref()
+                        .and_then(|p| p.percent)
+                        .map(|p| format!(" ({p:.0}%)"))
+                        .unwrap_or_default();
+                    format!("It is being downloaded{pct}. Check the Freeside status page.")
+                }
+                PrepStage::Finalizing => {
+                    "The download is complete and the model is being finalized.".to_string()
+                }
+                PrepStage::Cancelling => "The download is being cancelled.".to_string(),
             }
-            AvailabilityState::Downloading => {
-                let pct = av
-                    .progress
-                    .as_ref()
-                    .and_then(|p| p.percent)
-                    .map(|p| format!(" ({p:.0}%)"))
-                    .unwrap_or_default();
-                format!("It is being downloaded{pct}. Check the Freeside status page.")
-            }
-            AvailabilityState::Finalizing => {
-                "The download is complete and the model is being finalized.".to_string()
-            }
-            AvailabilityState::Cancelling => "The download is being cancelled.".to_string(),
-            AvailabilityState::Failed => {
-                format!(
-                    "The last local preparation failed: {}. Retry it on the Freeside status page.",
-                    av.error.as_deref().unwrap_or("unknown error")
-                )
+        } else {
+            match &slot.local {
+                Local::Unknown { .. } | Local::Available => return None,
+                Local::Missing => {
+                    "It is not available locally. Start the download on the Freeside status page."
+                        .to_string()
+                }
+                Local::Failed { error } => {
+                    format!(
+                        "The last local preparation failed: {error}. Retry it on the Freeside status page."
+                    )
+                }
             }
         };
         // 409 is intentional: a 5xx response makes common OpenAI clients retry
@@ -54,95 +56,69 @@ impl Manager {
     }
 
     pub async fn start_download(self: &Arc<Self>, model_key: usize) -> Result<Value, ApiError> {
-        let mut job_slot = self.download_job.lock().await;
-        if let Some(job) = job_slot.as_ref() {
-            return Err(ApiError::new(
-                409,
-                "download_in_progress",
-                format!(
-                    "A download for {} is already in progress",
-                    self.cfg.models[job.model_key].name
-                ),
-            ));
-        }
-        let prep_mode = {
-            let mut inner = self.inner.lock().await;
-            if inner.shutting_down {
+        let mut handle_slot = self.prep_handle.lock().await;
+        let (prep_mode, rx, availability) = {
+            let mut guard = self.inner.lock().await;
+            let inner = &mut *guard;
+            if inner.lifecycle.is_shutting_down() {
                 return Err(ApiError::new(
                     503,
                     "shutting_down",
                     "freeside is shutting down",
                 ));
             }
-            let Some(av) = inner.availability.get_mut(model_key) else {
+            if let Some(job) = inner.prep.as_ref() {
+                return Err(ApiError::new(
+                    409,
+                    "download_in_progress",
+                    format!(
+                        "A download for {} is already in progress",
+                        self.cfg.models[job.model].name
+                    ),
+                ));
+            }
+            let Some(slot) = inner.models.get(model_key) else {
                 return Err(ApiError::new(500, "internal_error", "unknown model"));
             };
-            let check_first = av.state == AvailabilityState::Unknown;
+            let check_first = matches!(slot.local, Local::Unknown { .. });
+            if matches!(slot.local, Local::Available) {
+                return Err(ApiError::new(
+                    409,
+                    "already_available",
+                    format!(
+                        "{} is already available locally",
+                        self.cfg.models[model_key].name
+                    ),
+                ));
+            }
             let prep_mode = if check_first {
                 PrepMode::CheckThenDownload
             } else {
                 PrepMode::Download
             };
-            match av.state {
-                AvailabilityState::Available => {
-                    return Err(ApiError::new(
-                        409,
-                        "already_available",
-                        format!(
-                            "{} is already available locally",
-                            self.cfg.models[model_key].name
-                        ),
-                    ));
-                }
-                AvailabilityState::Checking
-                | AvailabilityState::Downloading
-                | AvailabilityState::Finalizing
-                | AvailabilityState::Cancelling => {
-                    return Err(ApiError::new(
-                        409,
-                        "download_in_progress",
-                        format!(
-                            "{} is already being downloaded or checked",
-                            self.cfg.models[model_key].name
-                        ),
-                    ));
-                }
-                _ => {}
+            let (tx, rx) = oneshot::channel();
+            let (stage, progress) = if check_first {
+                (PrepStage::Checking, None)
+            } else {
+                (PrepStage::Downloading, Some(DownloadProgress::initial()))
+            };
+            inner.prep = Some(PrepJob {
+                model: model_key,
+                stage,
+                progress,
+                loading_started: false,
+                cancel: Some(tx),
+            });
+            if let Some(slot) = inner.models.get_mut(model_key) {
+                slot.updated_at = now_iso();
             }
-            av.state = if check_first {
-                AvailabilityState::Checking
-            } else {
-                AvailabilityState::Downloading
-            };
-            av.error = None;
-            av.progress = if check_first {
-                None
-            } else {
-                Some(DownloadProgress::initial())
-            };
-            av.loading_started = false;
-            av.updated_at = now_iso();
             // A previous offline start failure is no longer the current
             // proxy error once the user starts the download.
-            if inner.phase == Phase::Failed {
-                inner.phase = Phase::Stopped;
-                inner.error = None;
+            if matches!(inner.serving, super::state::Serving::Failed { .. }) {
+                inner.serving = super::state::Serving::Idle;
             }
-            prep_mode
-        };
-        let (tx, rx) = oneshot::channel();
-        *job_slot = Some(ActiveDownload {
-            model_key,
-            cancel: Some(tx),
-            handle: None,
-        });
-        let availability = {
-            let inner = self.inner.lock().await;
-            inner
-                .availability
-                .get(model_key)
-                .map(ModelAvailability::as_json)
-                .unwrap_or(Value::Null)
+            let availability = inner.model_availability_json(model_key);
+            (prep_mode, rx, availability)
         };
         self.logger.event(
             "info",
@@ -160,9 +136,8 @@ impl Manager {
         let handle = tokio::spawn(async move {
             run_prep_process(mgr, model_key, rx, prep_mode).await;
         });
-        if let Some(job) = job_slot.as_mut() {
-            job.handle = Some(handle);
-        }
+        *handle_slot = Some(handle);
+        drop(handle_slot);
         Ok(json!({
             "object": "proxy.download",
             "model": self.cfg.models[model_key].name,
@@ -171,33 +146,34 @@ impl Manager {
     }
 
     async fn start_check_only(self: &Arc<Self>, model_key: usize) -> bool {
-        let mut job_slot = self.download_job.lock().await;
-        if job_slot.is_some() {
-            return false;
-        }
-        {
-            let mut inner = self.inner.lock().await;
-            if inner.shutting_down || inner.phase != Phase::Stopped {
+        let mut handle_slot = self.prep_handle.lock().await;
+        let rx = {
+            let mut guard = self.inner.lock().await;
+            let inner = &mut *guard;
+            if inner.prep.is_some() {
                 return false;
             }
-            let Some(av) = inner.availability.get_mut(model_key) else {
+            if inner.lifecycle.is_shutting_down() || !inner.serving.is_idle() {
+                return false;
+            }
+            let Some(slot) = inner.models.get_mut(model_key) else {
                 return false;
             };
-            if av.state != AvailabilityState::Unknown {
+            if !matches!(slot.local, Local::Unknown { .. }) {
                 return false;
             }
-            av.state = AvailabilityState::Checking;
-            av.error = None;
-            av.progress = None;
-            av.loading_started = false;
-            av.updated_at = now_iso();
-        }
-        let (tx, rx) = oneshot::channel();
-        *job_slot = Some(ActiveDownload {
-            model_key,
-            cancel: Some(tx),
-            handle: None,
-        });
+            slot.local = Local::Unknown { last_error: None };
+            slot.updated_at = now_iso();
+            let (tx, rx) = oneshot::channel();
+            inner.prep = Some(PrepJob {
+                model: model_key,
+                stage: PrepStage::Checking,
+                progress: None,
+                loading_started: false,
+                cancel: Some(tx),
+            });
+            rx
+        };
         self.logger.event(
             "info",
             "model.local.check",
@@ -211,9 +187,7 @@ impl Manager {
         let handle = tokio::spawn(async move {
             run_prep_process(mgr, model_key, rx, PrepMode::CheckOnly).await;
         });
-        if let Some(job) = job_slot.as_mut() {
-            job.handle = Some(handle);
-        }
+        *handle_slot = Some(handle);
         true
     }
 
@@ -221,19 +195,14 @@ impl Manager {
         tokio::time::sleep(Duration::from_millis(500)).await;
         for model_key in 0..self.cfg.models.len() {
             loop {
-                if self.is_shutting_down().await || self.phase().await != Phase::Stopped {
-                    return;
-                }
-                let state = {
+                {
                     let inner = self.inner.lock().await;
-                    inner
-                        .availability
-                        .get(model_key)
-                        .map(|a| a.state)
-                        .unwrap_or(AvailabilityState::Unknown)
-                };
-                if state != AvailabilityState::Unknown {
-                    break;
+                    if inner.lifecycle.is_shutting_down() || !inner.serving.is_idle() {
+                        return;
+                    }
+                    if inner.availability_state(model_key) != "unknown" {
+                        break;
+                    }
                 }
                 if self.start_check_only(model_key).await {
                     break;
@@ -242,15 +211,11 @@ impl Manager {
             }
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let state = {
+                let checking = {
                     let inner = self.inner.lock().await;
-                    inner
-                        .availability
-                        .get(model_key)
-                        .map(|a| a.state)
-                        .unwrap_or(AvailabilityState::Unknown)
+                    inner.availability_state(model_key) == "checking"
                 };
-                if state != AvailabilityState::Checking {
+                if !checking {
                     break;
                 }
             }
@@ -258,57 +223,55 @@ impl Manager {
     }
 
     pub async fn cancel_download(&self, model_key: usize) -> Result<Value, ApiError> {
-        let mut slot = self.download_job.lock().await;
-        let Some(job) = slot.as_mut() else {
+        let mut guard = self.inner.lock().await;
+        let inner = &mut *guard;
+        let Some(job) = inner.prep.as_mut() else {
             return Ok(json!({
                 "object": "proxy.download.cancel",
                 "model": self.cfg.models[model_key].name,
                 "status": "not_running",
             }));
         };
-        if job.model_key != model_key {
+        if job.model != model_key {
             return Err(ApiError::new(
                 409,
                 "different_download",
                 format!(
                     "A download for {} is currently running",
-                    self.cfg.models[job.model_key].name
+                    self.cfg.models[job.model].name
                 ),
             ));
         }
-        let previous_state = {
-            let mut inner = self.inner.lock().await;
-            let Some(av) = inner.availability.get_mut(model_key) else {
-                return Err(ApiError::new(500, "internal_error", "unknown model"));
-            };
-            match av.state {
-                AvailabilityState::Cancelling => {
-                    return Ok(json!({
-                        "object": "proxy.download.cancel",
-                        "model": self.cfg.models[model_key].name,
-                        "status": "cancelling",
-                    }));
-                }
-                AvailabilityState::Checking | AvailabilityState::Downloading => {
-                    let previous = av.state;
-                    av.state = AvailabilityState::Cancelling;
-                    av.updated_at = now_iso();
-                    previous
-                }
-                _ => {
-                    return Err(ApiError::new(
-                        409,
-                        "not_cancellable",
-                        "The download can no longer be cancelled",
-                    ));
-                }
+        let previous_stage = match job.stage {
+            PrepStage::Cancelling => {
+                return Ok(json!({
+                    "object": "proxy.download.cancel",
+                    "model": self.cfg.models[model_key].name,
+                    "status": "cancelling",
+                }));
+            }
+            PrepStage::Checking | PrepStage::Downloading => job.stage,
+            PrepStage::Finalizing => {
+                return Err(ApiError::new(
+                    409,
+                    "not_cancellable",
+                    "The download can no longer be cancelled",
+                ));
             }
         };
-        let Some(tx) = job.cancel.take() else {
-            let mut inner = self.inner.lock().await;
-            if let Some(av) = inner.availability.get_mut(model_key) {
-                av.state = previous_state;
-                av.updated_at = now_iso();
+        job.stage = PrepStage::Cancelling;
+        let cancel = job.cancel.take();
+        if let Some(slot) = inner.models.get_mut(model_key) {
+            slot.updated_at = now_iso();
+        }
+        let Some(tx) = cancel else {
+            if let Some(job) = inner.prep.as_mut()
+                && job.model == model_key
+            {
+                job.stage = previous_stage;
+            }
+            if let Some(slot) = inner.models.get_mut(model_key) {
+                slot.updated_at = now_iso();
             }
             return Err(ApiError::new(
                 409,
@@ -317,6 +280,7 @@ impl Manager {
             ));
         };
         let _ = tx.send(());
+        drop(guard);
         self.logger.event(
             "info",
             "model.download.cancel",
@@ -333,61 +297,71 @@ impl Manager {
         }))
     }
 
-    pub(super) async fn clear_download_job(&self, model_key: usize) {
-        let mut slot = self.download_job.lock().await;
-        if slot.as_ref().map(|j| j.model_key) == Some(model_key) {
-            *slot = None;
+    /// Beendet den globalen Preparation-Job für `model_key` (falls vorhanden),
+    /// setzt optional das lokale Ergebnis und räumt den Task-Handle auf.
+    pub(super) async fn finish_prep_job(&self, model_key: usize, local: Option<Local>) {
+        let mut handle_slot = self.prep_handle.lock().await;
+        let mut guard = self.inner.lock().await;
+        let inner = &mut *guard;
+        if inner.prep.as_ref().map(|j| j.model) == Some(model_key) {
+            inner.prep = None;
         }
-    }
-
-    pub(super) async fn set_availability(
-        &self,
-        model_key: usize,
-        state: AvailabilityState,
-        error: Option<String>,
-    ) {
-        let mut inner = self.inner.lock().await;
-        if let Some(av) = inner.availability.get_mut(model_key) {
-            av.state = state;
-            av.error = error;
-            av.updated_at = now_iso();
-            if matches!(
-                state,
-                AvailabilityState::Unknown
-                    | AvailabilityState::Available
-                    | AvailabilityState::Missing
-            ) {
-                av.progress = None;
-            }
+        if let Some(local) = local {
+            inner.set_local(model_key, local);
+        }
+        if inner.prep.is_none() {
+            *handle_slot = None;
         }
     }
 
     pub(super) async fn mark_available_after_check(&self, model_key: usize) -> bool {
-        let mut inner = self.inner.lock().await;
-        let Some(av) = inner.availability.get_mut(model_key) else {
-            return false;
-        };
-        if av.state != AvailabilityState::Checking {
+        let mut guard = self.inner.lock().await;
+        let inner = &mut *guard;
+        let matches_check = inner
+            .prep
+            .as_ref()
+            .is_some_and(|j| j.model == model_key && j.stage == PrepStage::Checking);
+        if !matches_check {
             return false;
         }
-        av.state = AvailabilityState::Available;
-        av.error = None;
-        av.progress = None;
-        av.updated_at = now_iso();
+        inner.prep = None;
+        inner.set_local(model_key, Local::Available);
         true
     }
 
     pub(super) async fn begin_finalizing(&self, model_key: usize) -> bool {
-        let mut inner = self.inner.lock().await;
-        let Some(av) = inner.availability.get_mut(model_key) else {
+        let mut guard = self.inner.lock().await;
+        let RouterState { prep, models, .. } = &mut *guard;
+        let Some(job) = prep.as_mut() else {
             return false;
         };
-        if av.state != AvailabilityState::Downloading && av.state != AvailabilityState::Checking {
+        if job.model != model_key
+            || !matches!(job.stage, PrepStage::Checking | PrepStage::Downloading)
+        {
             return false;
         }
-        av.state = AvailabilityState::Finalizing;
-        av.error = None;
-        av.updated_at = now_iso();
+        job.stage = PrepStage::Finalizing;
+        if let Some(slot) = models.get_mut(model_key) {
+            slot.updated_at = now_iso();
+        }
+        true
+    }
+
+    pub(super) async fn begin_download_after_check(&self, model_key: usize) -> bool {
+        let mut guard = self.inner.lock().await;
+        let RouterState { prep, models, .. } = &mut *guard;
+        let Some(job) = prep.as_mut() else {
+            return false;
+        };
+        if job.model != model_key || job.stage != PrepStage::Checking {
+            return false;
+        }
+        job.stage = PrepStage::Downloading;
+        job.progress = Some(DownloadProgress::initial());
+        job.loading_started = false;
+        if let Some(slot) = models.get_mut(model_key) {
+            slot.updated_at = now_iso();
+        }
         true
     }
 
@@ -401,26 +375,30 @@ impl Manager {
         if parsed.is_none() && !starts_loading {
             return;
         }
-        let mut inner = self.inner.lock().await;
+        let mut guard = self.inner.lock().await;
+        let inner = &mut *guard;
         let (parsed_percent, updated_at) = {
-            let Some(av) = inner.availability.get_mut(model_key) else {
+            let RouterState { prep, models, .. } = inner;
+            let Some(job) = prep.as_mut().filter(|j| j.model == model_key) else {
                 return;
             };
-            if av.state != AvailabilityState::Checking
-                && av.state != AvailabilityState::Downloading
-                && av.state != AvailabilityState::Finalizing
-            {
+            if !matches!(
+                job.stage,
+                PrepStage::Checking | PrepStage::Downloading | PrepStage::Finalizing
+            ) {
                 return;
             }
             if starts_loading {
-                av.loading_started = true;
-                av.updated_at = now_iso();
+                job.loading_started = true;
+                if let Some(slot) = models.get_mut(model_key) {
+                    slot.updated_at = now_iso();
+                }
             }
             let Some(parsed) = parsed.as_ref() else {
                 return;
             };
             let now = Instant::now();
-            let prev = av.progress.get_or_insert_with(DownloadProgress::initial);
+            let prev = job.progress.get_or_insert_with(DownloadProgress::initial);
             let elapsed = now.duration_since(prev.updated_instant).as_secs_f64();
             let delta = parsed.done_bytes - prev.done_bytes;
             if delta > 0.0 && elapsed >= 0.05 {
@@ -440,7 +418,9 @@ impl Manager {
             }));
             prev.updated_at = now_iso();
             prev.updated_instant = now;
-            av.updated_at = now_iso();
+            if let Some(slot) = models.get_mut(model_key) {
+                slot.updated_at = now_iso();
+            }
             (prev.percent, prev.updated_at.clone())
         };
         let Some(parsed) = parsed else {

@@ -1,8 +1,7 @@
 use super::Manager;
-use super::state::{AvailabilityState, DownloadProgress, PrepMode};
-use super::supervisor::{line_indicates_missing_model, terminate_process_group};
+use super::state::{Local, PrepMode, line_indicates_missing_model};
+use super::supervisor::terminate_process_group;
 use crate::logger::Logger;
-use crate::stats::now_iso;
 use serde_json::{Map, json};
 use std::collections::VecDeque;
 use std::process::Stdio;
@@ -124,13 +123,13 @@ pub(super) async fn run_prep_process(
     let check_first = mode != PrepMode::Download;
     let model = &mgr.cfg.models[model_key];
     let Some(prep_port) = free_local_port() else {
-        mgr.set_availability(
+        mgr.finish_prep_job(
             model_key,
-            AvailabilityState::Failed,
-            Some("could not allocate an internal port".into()),
+            Some(Local::Failed {
+                error: "could not allocate an internal port".into(),
+            }),
         )
         .await;
-        mgr.clear_download_job(model_key).await;
         return;
     };
     if check_first {
@@ -138,9 +137,8 @@ pub(super) async fn run_prep_process(
             Ok(child) => child,
             Err(e) => {
                 let msg = format!("Local availability check could not be started: {e}");
-                mgr.set_availability(model_key, AvailabilityState::Failed, Some(msg))
+                mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
                     .await;
-                mgr.clear_download_job(model_key).await;
                 return;
             }
         };
@@ -157,11 +155,7 @@ pub(super) async fn run_prep_process(
         loop {
             let loading = {
                 let inner = mgr.inner.lock().await;
-                inner
-                    .availability
-                    .get(model_key)
-                    .map(|a| a.loading_started)
-                    .unwrap_or(false)
+                inner.prep_loading_started(model_key)
             };
             if loading {
                 found = true;
@@ -200,6 +194,7 @@ pub(super) async fn run_prep_process(
             cancelled = true;
         }
         if found {
+            mgr.finish_prep_job(model_key, None).await;
             mgr.logger.event(
                 "info",
                 "model.local.available",
@@ -209,15 +204,15 @@ pub(super) async fn run_prep_process(
                 ),
                 Logger::with_fields(vec![("model", json!(model.name))]),
             );
-            mgr.clear_download_job(model_key).await;
             return;
         }
         if cancelled {
-            if !mgr.is_shutting_down().await {
-                mgr.set_availability(model_key, AvailabilityState::Unknown, None)
-                    .await;
-            }
-            mgr.clear_download_job(model_key).await;
+            let local = if mgr.is_shutting_down().await {
+                None
+            } else {
+                Some(Local::Unknown { last_error: None })
+            };
+            mgr.finish_prep_job(model_key, local).await;
             return;
         }
         let missing = {
@@ -241,9 +236,13 @@ pub(super) async fn run_prep_process(
             // A failed check is not proof that the model is missing or
             // unusable; leave requests able to try the model and report the
             // real start error.
-            mgr.set_availability(model_key, AvailabilityState::Unknown, Some(detail))
-                .await;
-            mgr.clear_download_job(model_key).await;
+            mgr.finish_prep_job(
+                model_key,
+                Some(Local::Unknown {
+                    last_error: Some(detail),
+                }),
+            )
+            .await;
             return;
         }
         mgr.logger.event(
@@ -261,31 +260,17 @@ pub(super) async fn run_prep_process(
             Logger::with_fields(vec![("model", json!(model.name))]),
         );
         if mode == PrepMode::CheckOnly {
-            mgr.set_availability(model_key, AvailabilityState::Missing, None)
-                .await;
-            mgr.clear_download_job(model_key).await;
+            mgr.finish_prep_job(model_key, Some(Local::Missing)).await;
             return;
         }
-        let transitioned_to_download = {
-            let mut inner = mgr.inner.lock().await;
-            if let Some(av) = inner.availability.get_mut(model_key)
-                && av.state == AvailabilityState::Checking
-            {
-                av.state = AvailabilityState::Downloading;
-                av.progress = Some(DownloadProgress::initial());
-                av.loading_started = false;
-                av.updated_at = now_iso();
-                true
-            } else {
-                false
-            }
-        };
+        let transitioned_to_download = mgr.begin_download_after_check(model_key).await;
         if !transitioned_to_download {
-            if !mgr.is_shutting_down().await {
-                mgr.set_availability(model_key, AvailabilityState::Unknown, None)
-                    .await;
-            }
-            mgr.clear_download_job(model_key).await;
+            let local = if mgr.is_shutting_down().await {
+                None
+            } else {
+                Some(Local::Unknown { last_error: None })
+            };
+            mgr.finish_prep_job(model_key, local).await;
             return;
         }
     }
@@ -295,9 +280,8 @@ pub(super) async fn run_prep_process(
         Err(e) => {
             let msg = format!("Download process could not be started: {e}");
             mgr.logger.error("model.download.failed", &msg, Map::new());
-            mgr.set_availability(model_key, AvailabilityState::Failed, Some(msg))
+            mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
                 .await;
-            mgr.clear_download_job(model_key).await;
             return;
         }
     };
@@ -341,11 +325,7 @@ pub(super) async fn run_prep_process(
         if guard.is_none() {
             let loading_started = {
                 let inner = mgr.inner.lock().await;
-                inner
-                    .availability
-                    .get(model_key)
-                    .map(|a| a.loading_started)
-                    .unwrap_or(false)
+                inner.prep_loading_started(model_key)
             };
             if loading_started {
                 // Splash prints "Loading" before it starts loading weights.
@@ -416,15 +396,7 @@ pub(super) async fn run_prep_process(
     drop(guard);
 
     if success {
-        {
-            let mut inner = mgr.inner.lock().await;
-            if let Some(av) = inner.availability.get_mut(model_key) {
-                av.state = AvailabilityState::Available;
-                av.error = None;
-                av.progress = None;
-                av.updated_at = now_iso();
-            }
-        }
+        mgr.finish_prep_job(model_key, Some(Local::Available)).await;
         mgr.logger.event(
             "info",
             "model.download.done",
@@ -432,10 +404,12 @@ pub(super) async fn run_prep_process(
             Logger::with_fields(vec![("model", json!(model.name))]),
         );
     } else if cancelled {
-        if !mgr.is_shutting_down().await {
-            mgr.set_availability(model_key, AvailabilityState::Missing, None)
-                .await;
-        }
+        let local = if mgr.is_shutting_down().await {
+            None
+        } else {
+            Some(Local::Missing)
+        };
+        mgr.finish_prep_job(model_key, local).await;
     } else {
         let detail = {
             let r = recent.lock().await;
@@ -451,8 +425,7 @@ pub(super) async fn run_prep_process(
             &format!("Preparation of {} failed: {detail}", model.name),
             Logger::with_fields(vec![("model", json!(model.name))]),
         );
-        mgr.set_availability(model_key, AvailabilityState::Failed, Some(detail))
+        mgr.finish_prep_job(model_key, Some(Local::Failed { error: detail }))
             .await;
     }
-    mgr.clear_download_job(model_key).await;
 }

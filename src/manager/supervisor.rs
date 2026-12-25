@@ -1,5 +1,7 @@
 use super::Manager;
-use super::state::{AvailabilityState, ModelHistoryEntry, Phase, SplashLog, SplashLogLine};
+use super::state::{
+    ModelHistoryEntry, ServeFailure, Serving, SplashLogLine, line_indicates_missing_model,
+};
 use super::status::observe_splash_line;
 use crate::config::is_valid_splash_alias_name;
 use crate::error::ApiError;
@@ -81,15 +83,11 @@ impl Manager {
         let child_opt = self.child.lock().await.take();
         {
             let mut inner = self.inner.lock().await;
-            inner.phase = Phase::Stopping;
+            inner.begin_stopping();
         }
         let Some(mut child) = child_opt else {
             let mut inner = self.inner.lock().await;
-            inner.phase = Phase::Stopped;
-            inner.current_model = None;
-            inner.pid = None;
-            inner.ready_at = None;
-            inner.loading_progress = None;
+            inner.mark_stopped();
             return;
         };
         let pid = child.id();
@@ -111,11 +109,7 @@ impl Manager {
         }
         {
             let mut inner = self.inner.lock().await;
-            inner.pid = None;
-            inner.phase = Phase::Stopped;
-            inner.current_model = None;
-            inner.ready_at = None;
-            inner.loading_progress = None;
+            inner.mark_stopped();
         }
         let _ = fs::remove_file(&self.cfg.splash.state_file);
         self.logger.info("model.stop", "Splash instance stopped");
@@ -123,27 +117,10 @@ impl Manager {
 
     pub(super) async fn start_model(self: &Arc<Self>, model_key: usize) -> Result<(), String> {
         let model = &self.cfg.models[model_key];
-        let instance_id = {
+        let (instance_id, started, started_at) = {
             let mut inner = self.inner.lock().await;
-            inner.instance_seq += 1;
-            let instance_id = inner.instance_seq;
-            inner.phase = Phase::Starting;
-            inner.current_model = Some(model_key);
-            inner.error = None;
-            inner.started_at = Some(now_iso());
-            inner.started_instant = Some(Instant::now());
-            inner.ready_at = None;
-            inner.pid = None;
-            inner.downloads.clear();
-            inner.loading_progress = None;
-            let mut log = SplashLog::new();
-            log.instance_id = instance_id;
-            log.model = Some(model.name.clone());
-            log.model_id = Some(model.id.clone());
-            inner.splash_log = log;
-            instance_id
+            inner.begin_serving(model_key, &model.name, &model.id)
         };
-        let started = Instant::now();
         self.logger.event(
             "info",
             "model.start",
@@ -197,14 +174,15 @@ impl Manager {
             Ok(c) => c,
             Err(e) => {
                 let msg = format!("Splash could not be started: {e}");
-                self.mark_start_failed(model_key, &msg, started).await;
+                self.mark_start_failed(model_key, &msg, started, &started_at)
+                    .await;
                 return Err(msg);
             }
         };
         let pid = child.id();
         {
             let mut inner = self.inner.lock().await;
-            inner.pid = pid;
+            inner.set_starting_pid(pid);
         }
         if let Some(pid) = pid {
             self.write_state_file(pid, &model.name, &model.id);
@@ -255,7 +233,8 @@ impl Manager {
                                 )
                             };
                             self.stop_current().await;
-                            self.mark_start_failed(model_key, &msg, started).await;
+                            self.mark_start_failed(model_key, &msg, started, &started_at)
+                                .await;
                             return Err(msg);
                         }
                         Ok(None) => {}
@@ -263,14 +242,16 @@ impl Manager {
                             drop(guard);
                             let msg = format!("Could not read Splash process status: {e}");
                             self.stop_current().await;
-                            self.mark_start_failed(model_key, &msg, started).await;
+                            self.mark_start_failed(model_key, &msg, started, &started_at)
+                                .await;
                             return Err(msg);
                         }
                     }
                 } else {
                     drop(guard);
                     let msg = "Splash process is not running".to_string();
-                    self.mark_start_failed(model_key, &msg, started).await;
+                    self.mark_start_failed(model_key, &msg, started, &started_at)
+                        .await;
                     return Err(msg);
                 }
             }
@@ -297,31 +278,35 @@ impl Manager {
                     format!("{base} | last output: {tail}")
                 };
                 self.stop_current().await;
-                self.mark_start_failed(model_key, &msg, started).await;
+                self.mark_start_failed(model_key, &msg, started, &started_at)
+                    .await;
                 return Err(msg);
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
 
         let elapsed = started.elapsed().as_millis() as u64;
+        let Some(pid) = pid else {
+            let msg = "Splash process has no PID".to_string();
+            self.stop_current().await;
+            self.mark_start_failed(model_key, &msg, started, &started_at)
+                .await;
+            return Err(msg);
+        };
         {
             let mut inner = self.inner.lock().await;
-            inner.phase = Phase::Ready;
-            inner.ready_at = Some(now_iso());
-            inner.error = None;
-            inner.loading_progress = None;
-            if let Some(av) = inner.availability.get_mut(model_key) {
-                av.state = AvailabilityState::Available;
-                av.error = None;
-                av.updated_at = now_iso();
-                av.progress = None;
-            }
-            let started_at = inner.started_at.clone();
-            let ready_at = inner.ready_at.clone();
+            let Some(ready_at) = inner.mark_serving_ready(model_key) else {
+                drop(inner);
+                let msg = "Splash process could not transition to ready".to_string();
+                self.stop_current().await;
+                self.mark_start_failed(model_key, &msg, started, &started_at)
+                    .await;
+                return Err(msg);
+            };
             inner.model_history.push_back(ModelHistoryEntry {
                 model_key,
-                started_at,
-                ready_at,
+                started_at: Some(started_at.clone()),
+                ready_at: Some(ready_at),
                 duration_ms: elapsed,
                 outcome: "ready".into(),
                 error: None,
@@ -358,9 +343,9 @@ impl Manager {
                     };
                     {
                         let inner = mgr.inner.lock().await;
-                        if inner.instance_seq != instance_id
-                            || inner.shutting_down
-                            || inner.phase != Phase::Ready
+                        if inner.serving.instance() != Some(instance_id)
+                            || !inner.serving.is_ready()
+                            || inner.lifecycle.is_shutting_down()
                         {
                             return;
                         }
@@ -390,26 +375,30 @@ impl Manager {
     async fn handle_unexpected_child_exit(&self, instance_id: u64, pid: Option<u32>, detail: &str) {
         let (model_name, upstream_model) = {
             let mut inner = self.inner.lock().await;
-            if inner.instance_seq != instance_id
-                || inner.shutting_down
-                || inner.phase != Phase::Ready
-            {
+            if inner.lifecycle.is_shutting_down() {
                 return;
             }
-            let current = inner.current_model;
-            inner.phase = Phase::Failed;
-            inner.current_model = None;
-            inner.pid = None;
-            inner.ready_at = None;
-            inner.loading_progress = None;
+            let (current, started_at) = match &inner.serving {
+                Serving::Ready {
+                    model,
+                    instance,
+                    started_at,
+                    ..
+                } if *instance == instance_id => (*model, started_at.clone()),
+                _ => return,
+            };
             let msg = format!(
                 "Splash{} was unexpectedly terminated ({detail})",
                 pid.map(|p| format!(" (PID {p})")).unwrap_or_default()
             );
-            inner.error = Some(msg.clone());
+            inner.serving = Serving::Failed {
+                failure: ServeFailure::Crash { message: msg },
+                started_at,
+            };
+            inner.loading_progress = None;
             (
-                current.map(|k| self.cfg.models[k].name.clone()),
-                current.map(|k| self.cfg.models[k].id.clone()),
+                self.cfg.models[current].name.clone(),
+                self.cfg.models[current].id.clone(),
             )
         };
         let _ = fs::remove_file(&self.cfg.splash.state_file);
@@ -418,7 +407,7 @@ impl Manager {
             &format!(
                 "Splash{} for {} was unexpectedly terminated ({detail})",
                 pid.map(|p| format!(" (PID {p})")).unwrap_or_default(),
-                model_name.as_deref().unwrap_or("unknown model")
+                model_name
             ),
             Logger::with_fields(vec![
                 ("model", json!(model_name)),
@@ -429,63 +418,17 @@ impl Manager {
         );
     }
 
-    async fn mark_start_failed(&self, model_key: usize, message: &str, started: Instant) {
+    async fn mark_start_failed(
+        &self,
+        model_key: usize,
+        message: &str,
+        started: Instant,
+        started_at: &str,
+    ) {
         let elapsed = started.elapsed().as_millis() as u64;
         let missing = {
             let mut inner = self.inner.lock().await;
-            let missing = inner
-                .splash_log
-                .lines
-                .iter()
-                .rev()
-                .take(80)
-                .any(|l| line_indicates_missing_model(&l.line));
-            if missing {
-                if let Some(av) = inner.availability.get_mut(model_key) {
-                    av.state = AvailabilityState::Missing;
-                    av.error = None;
-                    av.updated_at = now_iso();
-                    av.progress = None;
-                }
-                // A missing local model is a normal availability state, not a
-                // proxy failure. Keep it out of the global error banner.
-                inner.phase = Phase::Stopped;
-                inner.error = None;
-            } else {
-                // A missing model is handled above; any other start failure
-                // may be transient. Do not leave a stale `Available` state
-                // behind, but keep the model retryable on the next request.
-                if let Some(av) = inner.availability.get_mut(model_key) {
-                    av.state = AvailabilityState::Unknown;
-                    av.error = Some(message.to_string());
-                    av.progress = None;
-                    av.loading_started = false;
-                    av.updated_at = now_iso();
-                }
-                inner.phase = Phase::Failed;
-                inner.error = Some(message.to_string());
-            }
-            inner.current_model = None;
-            inner.pid = None;
-            inner.ready_at = None;
-            inner.loading_progress = None;
-            let started_at = inner.started_at.clone();
-            inner.model_history.push_back(ModelHistoryEntry {
-                model_key,
-                started_at,
-                ready_at: None,
-                duration_ms: elapsed,
-                outcome: if missing { "not_available" } else { "failed" }.into(),
-                error: if missing {
-                    None
-                } else {
-                    Some(message.to_string())
-                },
-            });
-            while inner.model_history.len() > 20 {
-                inner.model_history.pop_front();
-            }
-            missing
+            inner.mark_start_failed(model_key, message, elapsed, started_at)
         };
         let model = &self.cfg.models[model_key];
         if missing {
@@ -579,26 +522,29 @@ impl Manager {
         );
     }
 
-    fn write_state_file_ready(&self, pid: Option<u32>, model_name: &str, model_id: &str) {
-        if let Some(pid) = pid {
-            let _ = write_state(
-                &self.cfg.splash.state_file,
-                json!({
-                    "pid": pid,
-                    "port": self.cfg.splash.port,
-                    "model": model_name,
-                    "upstreamModel": model_id,
-                    "phase": "ready",
-                    "readyAt": now_iso(),
-                }),
-            );
-        }
+    fn write_state_file_ready(&self, pid: u32, model_name: &str, model_id: &str) {
+        let _ = write_state(
+            &self.cfg.splash.state_file,
+            json!({
+                "pid": pid,
+                "port": self.cfg.splash.port,
+                "model": model_name,
+                "upstreamModel": model_id,
+                "phase": "ready",
+                "readyAt": now_iso(),
+            }),
+        );
     }
 
     pub async fn shutdown(&self) {
         {
             let mut inner = self.inner.lock().await;
-            inner.shutting_down = true;
+            inner.lifecycle = super::state::Lifecycle::ShuttingDown;
+            if let Some(job) = inner.prep.as_mut()
+                && let Some(tx) = job.cancel.take()
+            {
+                let _ = tx.send(());
+            }
         }
         {
             let mut q = self.queue.lock().await;
@@ -610,14 +556,9 @@ impl Manager {
                 )));
             }
         }
-        let job = self.download_job.lock().await.take();
-        if let Some(mut job) = job {
-            if let Some(tx) = job.cancel.take() {
-                let _ = tx.send(());
-            }
-            if let Some(handle) = job.handle.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
-            }
+        let handle = self.prep_handle.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
         }
         self.stop_current().await;
         let _ = fs::remove_file(&self.cfg.splash.state_file);
@@ -666,15 +607,6 @@ fn process_group_id(pid: i32) -> Option<i32> {
         return None;
     }
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-}
-
-pub(super) fn line_indicates_missing_model(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    lower.contains("hf_hub_offline")
-        || lower.contains("not installed")
-        || lower.contains("not available locally")
-        || lower.contains("model is missing")
-        || lower.contains("no local model")
 }
 
 pub(super) async fn terminate_process_group(child: &mut Child) {

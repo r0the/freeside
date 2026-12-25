@@ -1,8 +1,6 @@
 use super::Manager;
 use super::downloads::{parse_download_line, strip_splash_timestamp};
-use super::state::{
-    ActiveRequest, AvailabilityState, Inner, MetricsPatch, ModelAvailability, Phase,
-};
+use super::state::{ActiveRequest, Local, MetricsPatch, Phase, RouterState};
 use crate::stats::{StatRecord, now_iso, summarize_records};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -10,16 +8,19 @@ use std::time::{Duration, Instant};
 
 impl Manager {
     pub async fn phase(&self) -> Phase {
-        self.inner.lock().await.phase
+        self.inner.lock().await.serving.phase()
     }
 
     pub async fn ready_info(&self) -> (bool, String, Option<String>) {
         let inner = self.inner.lock().await;
-        let ready = inner.phase == Phase::Ready && inner.pid.is_some() && !inner.shutting_down;
+        let ready = inner.serving.is_ready() && !inner.lifecycle.is_shutting_down();
         (
             ready,
-            inner.phase.as_str().to_string(),
-            inner.current_model.map(|k| self.cfg.models[k].name.clone()),
+            inner.serving.phase().as_str().to_string(),
+            inner
+                .serving
+                .current_model()
+                .map(|k| self.cfg.models[k].name.clone()),
         )
     }
 
@@ -336,25 +337,27 @@ impl Manager {
         let inner = self.inner.lock().await;
         let mut configured = HashSet::new();
         let mut out = Vec::new();
+        let phase = inner.serving.phase();
+        let current_model = inner.serving.current_model();
+        let current_error = inner.serving.error().map(str::to_string);
+        let current_ready_at = inner.serving.ready_at().map(str::to_string);
         for m in &self.cfg.models {
             configured.insert(m.name.clone());
             configured.insert(m.id.clone());
             for a in &m.aliases {
                 configured.insert(a.clone());
             }
-            let current = inner.current_model == Some(m.key);
+            let current = current_model == Some(m.key);
             let missing_locally = inner
-                .availability
-                .get(m.key)
-                .map(|a| a.state == AvailabilityState::Missing)
-                .unwrap_or(false);
+                .local(m.key)
+                .is_some_and(|local| *local == Local::Missing);
             let last = inner
                 .model_history
                 .iter()
                 .rev()
                 .find(|h| h.model_key == m.key);
             let state = if current {
-                match inner.phase {
+                match phase {
                     Phase::Ready => "ready",
                     Phase::Starting => "starting",
                     Phase::Stopping => "stopping",
@@ -368,7 +371,7 @@ impl Manager {
             };
             let last_error = if state == "failed" {
                 if current {
-                    inner.error.clone()
+                    current_error.clone()
                 } else {
                     last.and_then(|h| h.error.clone())
                 }
@@ -385,16 +388,16 @@ impl Manager {
                 "aliases": m.aliases,
                 "lora": m.lora(),
                 "configured": true,
-                "active": current && inner.phase == Phase::Ready,
+                "active": current && phase == Phase::Ready,
                 "current": current,
                 "default": m.key == self.cfg.default_model,
                 "state": state,
-                "readyAt": if current { inner.ready_at.clone() } else { last.and_then(|h| h.ready_at.clone()) },
+                "readyAt": if current { current_ready_at.clone() } else { last.and_then(|h| h.ready_at.clone()) },
                 "lastError": last_error,
             });
             // Merge live metadata for the loaded model from Splash.
             if current
-                && inner.phase == Phase::Ready
+                && phase == Phase::Ready
                 && let Some(live_data) = live.and_then(|v| v.get("data")).and_then(|v| v.as_array())
                 && let Some(live_entry) = live_data.iter().find(|e| {
                     e.get("id")
@@ -446,7 +449,7 @@ impl Manager {
     pub async fn fetch_upstream_models(&self) -> Option<Value> {
         let ready = {
             let inner = self.inner.lock().await;
-            inner.phase == Phase::Ready && inner.pid.is_some()
+            inner.serving.is_ready()
         };
         if !ready {
             return None;
@@ -465,7 +468,7 @@ impl Manager {
     pub async fn upstream_status(&self) -> Option<Value> {
         let ready = {
             let inner = self.inner.lock().await;
-            inner.phase == Phase::Ready && inner.pid.is_some()
+            inner.serving.is_ready()
         };
         if !ready {
             return None;
@@ -484,7 +487,7 @@ impl Manager {
     pub(super) async fn sample_memory(&self) {
         let ready = {
             let inner = self.inner.lock().await;
-            inner.phase == Phase::Ready && inner.pid.is_some()
+            inner.serving.is_ready()
         };
         if !ready {
             return;
@@ -503,7 +506,10 @@ impl Manager {
         };
         let model = {
             let inner = self.inner.lock().await;
-            inner.current_model.map(|k| self.cfg.models[k].name.clone())
+            inner
+                .serving
+                .current_model()
+                .map(|k| self.cfg.models[k].name.clone())
         };
         let sample = json!({
             "ts": now_iso(),
@@ -585,23 +591,21 @@ impl Manager {
                 .into_iter()
                 .map(|(model, (count, oldest))| json!({"model": model, "count": count, "oldestWaitMs": oldest}))
                 .collect();
-            phase = inner.phase;
-            current_model = inner.current_model;
+            phase = inner.serving.phase();
+            current_model = inner.serving.current_model();
             last_model = inner.last_model;
-            pid = inner.pid;
-            error = inner.error.clone();
-            started_at = inner.started_at.clone();
-            ready_at = inner.ready_at.clone();
+            pid = inner.serving.pid();
+            error = inner.serving.error().map(str::to_string);
+            started_at = inner.serving.started_at().map(str::to_string);
+            ready_at = inner.serving.ready_at().map(str::to_string);
             last_switch_ms = inner.last_switch_ms;
-            pending_switch = inner.pending_switch.clone();
-            shutting_down = inner.shutting_down;
+            pending_switch = inner.pending_switch;
+            shutting_down = inner.lifecycle.is_shutting_down();
             memory_samples = inner.memory_samples.iter().cloned().collect();
             downloads = inner.downloads.values().cloned().collect();
             loading_progress = inner.loading_progress.clone();
-            availability_json = inner
-                .availability
-                .iter()
-                .map(ModelAvailability::as_json)
+            availability_json = (0..self.cfg.models.len())
+                .map(|k| inner.model_availability_json(k))
                 .collect();
         }
         let recent_output: Vec<Value> = {
@@ -663,6 +667,7 @@ impl Manager {
         let stats = self.stats_snapshot(range).await;
         let upstream = self.upstream_status().await;
         let uptime_ms = self.proxy_started_instant.elapsed().as_millis() as u64;
+        let pending_switch_name = pending_switch.map(|k| self.cfg.models[k].name.clone());
         let proxy = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "listen": format!("{}:{}", self.cfg.listen.host, self.cfg.listen.port),
@@ -677,8 +682,8 @@ impl Manager {
             "startedAt": started_at,
             "readyAt": ready_at,
             "lastSwitchMs": last_switch_ms,
-            "pendingSwitch": pending_switch,
-            "switching": pending_switch.is_some(),
+            "pendingSwitch": pending_switch_name,
+            "switching": pending_switch_name.is_some(),
             "shuttingDown": shutting_down,
             "activeRequests": active_count,
             "queuedRequests": queued_requests,
@@ -765,7 +770,7 @@ fn sample_host_memory() -> Option<Value> {
     }))
 }
 
-pub(super) fn observe_splash_line(inner: &mut Inner, line: &str) {
+pub(super) fn observe_splash_line(inner: &mut RouterState, line: &str) {
     let line = strip_splash_timestamp(line.trim_start());
     // "Warming up · 3 of 10 steps"
     if let Some(rest) = line.strip_prefix("Warming up · ") {

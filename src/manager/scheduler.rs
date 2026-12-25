@@ -1,5 +1,4 @@
 use super::Manager;
-use super::state::{AvailabilityState, Phase};
 use crate::error::ApiError;
 use crate::logger::Logger;
 use serde_json::{Map, json};
@@ -50,7 +49,10 @@ impl Manager {
             let previous_model = {
                 let mut inner = self.inner.lock().await;
                 inner.next_queue_id += 1;
-                inner.current_model.map(|k| self.cfg.models[k].name.clone())
+                inner
+                    .serving
+                    .current_model()
+                    .map(|k| self.cfg.models[k].name.clone())
             };
             self.queue.lock().await.push_back(QueueEntry {
                 model,
@@ -97,11 +99,7 @@ impl Manager {
 
             let current_ready = {
                 let inner = self.inner.lock().await;
-                if inner.phase == Phase::Ready {
-                    inner.current_model
-                } else {
-                    None
-                }
+                inner.serving.ready_model()
             };
 
             if current_ready == Some(front_model) {
@@ -168,20 +166,16 @@ impl Manager {
     }
 
     pub(super) async fn is_shutting_down(&self) -> bool {
-        self.inner.lock().await.shutting_down
+        self.inner.lock().await.lifecycle.is_shutting_down()
     }
 
     async fn switch_to(self: &Arc<Self>, target: usize) -> Result<(), ApiError> {
         loop {
-            let state = {
+            let checking = {
                 let inner = self.inner.lock().await;
-                inner
-                    .availability
-                    .get(target)
-                    .map(|a| a.state)
-                    .unwrap_or(AvailabilityState::Unknown)
+                inner.is_checking(target)
             };
-            if state != AvailabilityState::Checking {
+            if !checking {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -192,15 +186,15 @@ impl Manager {
         }
         let previous = {
             let mut inner = self.inner.lock().await;
-            if inner.shutting_down {
+            if inner.lifecycle.is_shutting_down() {
                 return Err(ApiError::new(
                     503,
                     "shutting_down",
                     "freeside is shutting down",
                 ));
             }
-            inner.pending_switch = Some(self.cfg.models[target].name.clone());
-            inner.current_model
+            inner.pending_switch = Some(target);
+            inner.serving.current_model()
         };
         let switch_started = Instant::now();
         let active_at_start = self.active_count.load(Ordering::Acquire);

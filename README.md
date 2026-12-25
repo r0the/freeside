@@ -11,7 +11,8 @@ locally (`127.0.0.1:8000`) and over WireGuard. Access on the WireGuard
 listener is restricted at the socket level via a CIDR allowlist.
 
 Details and milestones are in [PLAN.md](PLAN.md); the language decision is
-documented in [docs/adr/0001-language-rust.md](docs/adr/0001-language-rust.md).
+documented in [docs/adr/0001-language-rust.md](docs/adr/0001-language-rust.md),
+and the internal state model in [docs/state-model.md](docs/state-model.md).
 
 ## Requirements
 
@@ -158,6 +159,11 @@ are **never** forwarded to Splash – only the configured internal
   `SIGINT`/`SIGTERM` stops Splash cleanly.
 - **Logs/statistics:** JSON Lines in `splash.logFile`, request statistics in
   `stats.jsonl` (90 days). No secrets or prompt content in logs.
+- **State model:** all routing state lives in `RouterState`
+  (`src/manager/state.rs`) with orthogonal aspects for the serving instance,
+  per-model local availability, the single preparation job and shutdown;
+  `Phase` and availability strings are derived views. See
+  [docs/state-model.md](docs/state-model.md).
 
 ## Running as a service (macOS LaunchAgent)
 
