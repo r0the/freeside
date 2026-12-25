@@ -1057,6 +1057,16 @@ impl Manager {
                 inner.phase = Phase::Stopped;
                 inner.error = None;
             } else {
+                // A missing model is handled above; any other start failure
+                // may be transient. Do not leave a stale `Available` state
+                // behind, but keep the model retryable on the next request.
+                if let Some(av) = inner.availability.get_mut(model_key) {
+                    av.state = AvailabilityState::Unknown;
+                    av.error = Some(message.to_string());
+                    av.progress = None;
+                    av.loading_started = false;
+                    av.updated_at = now_iso();
+                }
                 inner.phase = Phase::Failed;
                 inner.error = Some(message.to_string());
             }
@@ -1235,7 +1245,7 @@ impl Manager {
             AvailabilityState::Cancelling => "The download is being cancelled.".to_string(),
             AvailabilityState::Failed => {
                 format!(
-                    "The last download failed: {}. Retry it on the Freeside status page.",
+                    "The last local preparation failed: {}. Retry it on the Freeside status page.",
                     av.error.as_deref().unwrap_or("unknown error")
                 )
             }
@@ -2821,7 +2831,10 @@ async fn run_prep_process(
                 &format!("Local check for {} failed: {detail}", model.name),
                 Logger::with_fields(vec![("model", json!(model.name))]),
             );
-            mgr.set_availability(model_key, AvailabilityState::Failed, Some(detail))
+            // A failed check is not proof that the model is missing or
+            // unusable; leave requests able to try the model and report the
+            // real start error.
+            mgr.set_availability(model_key, AvailabilityState::Unknown, Some(detail))
                 .await;
             mgr.clear_download_job(model_key).await;
             return;

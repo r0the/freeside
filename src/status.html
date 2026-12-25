@@ -449,7 +449,7 @@
     } else if (state === 'cancelling') {
       html += '<div class="local-meta">Cancelling …</div>';
     }
-    if (state === 'failed' && a.error) {
+    if ((state === 'failed' || state === 'unknown') && a.error) {
       html += `<div class="local-meta" title="${esc(a.error)}">${esc(String(a.error).slice(0, 80))}</div>`;
     }
     if (canControl && m.configured !== false) {
