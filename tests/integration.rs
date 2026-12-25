@@ -703,7 +703,19 @@ async fn status_html_and_icon() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
-    assert!(res.text().await.unwrap().contains("Freeside"));
+    let html = res.text().await.unwrap();
+    assert!(html.contains("Freeside"));
+    assert!(html.contains("id=\"version\""));
+    let status: Value = srv
+        .client()
+        .get(format!("{}/status?format=json", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["proxy"]["version"], env!("CARGO_PKG_VERSION"));
     let res = srv
         .client()
         .get(format!("{}/favicon.svg", srv.base))

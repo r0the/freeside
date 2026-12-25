@@ -188,7 +188,7 @@
 <header>
   <div>
     <h1>Freeside</h1>
-    <p class="subtitle">Status · <span id="listen">–</span></p>
+    <p class="subtitle">Status · <span id="listen">–</span> · <span id="version">–</span></p>
   </div>
   <div class="header-right">
     <span id="phase" class="badge">–</span>
@@ -814,6 +814,7 @@
     const u = data.upstream;
     const now = Date.now();
     $('listen').textContent = p.listen || '–';
+    $('version').textContent = p.version ? `v${p.version}` : '–';
     const phase = $('phase');
     phase.textContent = phaseLabel(p.phase);
     phase.className = `badge ${phaseClass(p.phase)}`;
