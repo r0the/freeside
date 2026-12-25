@@ -44,6 +44,14 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
+## Versioning
+
+The version is defined once in `Cargo.toml`. It is shown by
+`freeside --version`, in `GET /health` and the status JSON, and on the status
+page. Releases are SemVer tags on `main` with notes in
+[CHANGELOG.md](CHANGELOG.md); the rules and release checklist are in
+[docs/versioning.md](docs/versioning.md).
+
 ## Configuration
 
 Path: `~/.config/freeside/config.json` (or `--config PATH` /
@@ -116,9 +124,9 @@ key.
 | `POST /v1/proxy/download/cancel` | Requires header `X-Freeside-Action: cancel`; body `{"model":"…"}`: cancel a running download; partial cache data is kept. |
 | `GET /v1/responses/{id}` | Forwarded to the running Splash instance. |
 | `DELETE /v1/responses/{id}` | Forwarded to the running Splash instance. |
-| `GET /health` | `200` while Freeside is running. |
+| `GET /health` | `200` while Freeside is running (includes the Freeside version). |
 | `GET /ready` | `200` only with a ready Splash instance, otherwise `503` with phase. |
-| `GET /status` | HTML status page in browsers, JSON otherwise (`?format=json`, `?range=day\|week\|month\|all`). |
+| `GET /status` | HTML status page in browsers, including the Freeside version, or JSON otherwise (`?format=json`, `?range=day\|week\|month\|all`). |
 | `GET /v1/proxy/stats` | Session and overall statistics as JSON (`?range=day\|week\|month\|all`). |
 | `GET /v1/proxy/log` | Splash log of the current instance, paginated (`?after=<seq>&limit=<n>`). |
 | `GET /favicon.svg` | Project icon as favicon. |
