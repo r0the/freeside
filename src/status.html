@@ -617,7 +617,7 @@
           return `<tr>
             <td>${esc(fmtDateTime(m.startedAt))}</td>
             <td class="wrap">${esc(m.model || '–')}</td>
-            <td>${badge(label, ok ? 'ok' : 'err')}</td>
+            <td>${badge(label, ok ? 'ok' : (notAvailable ? 'warn' : 'err'))}</td>
             <td class="num">${esc(fmtDuration(m.durationMs))}</td>
             <td class="wrap">${esc(m.error || '–')}</td>
           </tr>`;

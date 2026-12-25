@@ -6,7 +6,6 @@ pub struct ApiError {
     pub status: u16,
     pub code: Option<String>,
     pub message: String,
-    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -15,7 +14,6 @@ impl ApiError {
             status,
             code: Some(code.to_string()),
             message: message.into(),
-            retry_after: None,
         }
     }
 
@@ -58,11 +56,6 @@ impl ApiError {
         let mut res = axum::Json(self.to_openai_json()).into_response();
         *res.status_mut() = axum::http::StatusCode::from_u16(self.status)
             .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-        if let Some(ra) = self.retry_after
-            && let Ok(v) = axum::http::HeaderValue::from_str(&ra.to_string())
-        {
-            res.headers_mut().insert("retry-after", v);
-        }
         res
     }
 }

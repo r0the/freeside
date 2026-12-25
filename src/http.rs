@@ -107,6 +107,33 @@ fn json_response(status: StatusCode, value: Value) -> Response<Body> {
     res
 }
 
+fn has_action_header(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get("x-freeside-action")
+        .and_then(|v| v.to_str().ok())
+        .map(|action| action == expected)
+        .unwrap_or(false)
+}
+
+async fn read_control_payload(body: Body, limit: usize) -> Result<Value, ApiError> {
+    let body_bytes = read_body(body, limit).await?;
+    if body_bytes.is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_slice(&body_bytes)
+            .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON body"))
+    }
+}
+
+fn control_model_name(payload: &Value, default_name: &str) -> String {
+    payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_name.to_string())
+}
+
 fn normalize_stats_range(value: Option<&String>) -> String {
     match value.map(|s| s.as_str()) {
         Some("day") => "day".into(),
@@ -363,11 +390,7 @@ async fn handle_inner(
         }
         // A custom header cannot be sent by a cross-origin HTML form and
         // forces a CORS preflight, which this server never allows.
-        let action = headers
-            .get("x-freeside-action")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if action != "download" {
+        if !has_action_header(&headers, "download") {
             return Err(ApiError::new(
                 403,
                 "forbidden",
@@ -375,19 +398,8 @@ async fn handle_inner(
             ));
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let body_bytes = read_body(body, limit).await?;
-        let payload: Value = if body_bytes.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(&body_bytes)
-                .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON body"))?
-        };
-        let requested = payload
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cfg.models[cfg.default_model].name.clone());
+        let payload = read_control_payload(body, limit).await?;
+        let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
         };
@@ -403,11 +415,7 @@ async fn handle_inner(
                 "model downloads are disabled on this listener",
             ));
         }
-        let action = headers
-            .get("x-freeside-action")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if action != "cancel" {
+        if !has_action_header(&headers, "cancel") {
             return Err(ApiError::new(
                 403,
                 "forbidden",
@@ -415,19 +423,8 @@ async fn handle_inner(
             ));
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let body_bytes = read_body(body, limit).await?;
-        let payload: Value = if body_bytes.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(&body_bytes)
-                .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON body"))?
-        };
-        let requested = payload
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cfg.models[cfg.default_model].name.clone());
+        let payload = read_control_payload(body, limit).await?;
+        let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
         };
@@ -443,11 +440,7 @@ async fn handle_inner(
                 "model control is disabled on this listener",
             ));
         }
-        let action = headers
-            .get("x-freeside-action")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if action != "switch" {
+        if !has_action_header(&headers, "switch") {
             return Err(ApiError::new(
                 403,
                 "forbidden",
@@ -455,19 +448,8 @@ async fn handle_inner(
             ));
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let body_bytes = read_body(body, limit).await?;
-        let payload: Value = if body_bytes.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(&body_bytes)
-                .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON body"))?
-        };
-        let requested = payload
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cfg.models[cfg.default_model].name.clone());
+        let payload = read_control_payload(body, limit).await?;
+        let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
         };
