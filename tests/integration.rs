@@ -351,6 +351,56 @@ async fn failed_start_returns_engine_failed_and_recovers() {
 }
 
 #[tokio::test]
+async fn failed_missing_model_is_cleared_and_no_model_request_uses_default() {
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(cache.path().join("owner_Model_A.ready"), b"ready\n").unwrap();
+    let srv = TestServer::start(Options {
+        default_args: vec![
+            "--fake-cache-dir".into(),
+            cache.path().to_string_lossy().into_owned(),
+        ],
+        ..Options::default()
+    })
+    .await;
+
+    let res = srv.chat("Model-B", json!({})).await;
+    assert_eq!(res.status(), 409);
+
+    let status: Value = srv
+        .client()
+        .get(format!("{}/status?format=json", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["proxy"]["currentModel"].is_null());
+    assert!(status["proxy"]["model"].is_null());
+    let model_b = status["proxy"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "Model-B")
+        .unwrap();
+    assert_eq!(model_b["current"], false);
+    assert_eq!(model_b["state"], "not_loaded");
+
+    // A request without `model` falls back to the default model, not the
+    // previously failed one.
+    let res = srv
+        .client()
+        .post(format!("{}/v1/chat/completions", srv.base))
+        .json(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["content"], "hello from owner/Model-A");
+}
+
+#[tokio::test]
 async fn crash_is_detected_and_next_request_restarts_model() {
     let srv = TestServer::start(Options::default()).await;
     let res = srv.chat("a", json!({})).await;

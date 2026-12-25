@@ -700,6 +700,12 @@ impl Manager {
             inner.phase = Phase::Stopping;
         }
         let Some(mut child) = child_opt else {
+            let mut inner = self.inner.lock().await;
+            inner.phase = Phase::Stopped;
+            inner.current_model = None;
+            inner.pid = None;
+            inner.ready_at = None;
+            inner.loading_progress = None;
             return;
         };
         let pid = child.id();
@@ -723,6 +729,9 @@ impl Manager {
             let mut inner = self.inner.lock().await;
             inner.pid = None;
             inner.phase = Phase::Stopped;
+            inner.current_model = None;
+            inner.ready_at = None;
+            inner.loading_progress = None;
         }
         let _ = fs::remove_file(&self.cfg.splash.state_file);
         self.logger.info("model.stop", "Splash instance stopped");
@@ -1049,8 +1058,10 @@ impl Manager {
                 inner.phase = Phase::Failed;
                 inner.error = Some(message.to_string());
             }
+            inner.current_model = None;
             inner.pid = None;
             inner.ready_at = None;
+            inner.loading_progress = None;
             let started_at = inner.started_at.clone();
             inner.model_history.push_back(ModelHistoryEntry {
                 model_key,
