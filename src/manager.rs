@@ -864,7 +864,14 @@ impl Manager {
                                 }
                                 tokio::time::sleep(Duration::from_millis(15)).await;
                             }
-                            let msg = format!("Splash exited during startup ({status})");
+                            let tail = self.splash_log_tail(6).await;
+                            let msg = if tail.is_empty() {
+                                format!("Splash exited during startup ({status})")
+                            } else {
+                                format!(
+                                    "Splash exited during startup ({status}) | last output: {tail}"
+                                )
+                            };
                             self.stop_current().await;
                             self.mark_start_failed(model_key, &msg, started).await;
                             return Err(msg);
@@ -897,10 +904,16 @@ impl Manager {
                 _ => {}
             }
             if Instant::now() >= deadline {
-                let msg = format!(
+                let tail = self.splash_log_tail(6).await;
+                let base = format!(
                     "Splash did not become ready in time ({} min)",
                     self.cfg.splash.start_timeout_ms / 60_000
                 );
+                let msg = if tail.is_empty() {
+                    base
+                } else {
+                    format!("{base} | last output: {tail}")
+                };
                 self.stop_current().await;
                 self.mark_start_failed(model_key, &msg, started).await;
                 return Err(msg);
@@ -1154,6 +1167,20 @@ impl Manager {
                 mgr.logger.event("info", "splash.output", &msg, Map::new());
             }
         });
+    }
+
+    async fn splash_log_tail(&self, max_lines: usize) -> String {
+        let inner = self.inner.lock().await;
+        let mut lines: Vec<String> = inner
+            .splash_log
+            .lines
+            .iter()
+            .rev()
+            .take(max_lines)
+            .map(|l| l.line.clone())
+            .collect();
+        lines.reverse();
+        lines.join(" / ")
     }
 
     fn write_state_file(&self, pid: u32, model_name: &str, model_id: &str) {
@@ -2701,6 +2728,7 @@ fn attach_prep_readers(
                     }
                     r.push_back(cleaned.clone());
                 }
+                mgr2.observe_download_line(model_key, &cleaned).await;
                 mgr2.logger
                     .event("info", "model.download.stderr", &cleaned, Map::new());
             }
