@@ -53,23 +53,39 @@ struct GlassPanel<Content: View>: View {
 
 /// Renders everything the web `/status` page shows: overview, models,
 /// active queries, memory, statistics & timings, Splash engine stats and
-/// the Splash log.
-struct ServerStatusView: View {
-    @EnvironmentObject private var localServer: LocalServerViewModel
+/// the Splash log. Used by the profile dashboard (local and remote).
+struct ServerStatusSections: View {
+    let status: ServerStatus?
+    let error: String?
+    let statsRange: String
+    let onSelectRange: (String) -> Void
+    let splashLines: [SplashLogLine]
+    let splashDroppedLines: Int
 
     var body: some View {
         Group {
-            if let status = localServer.status {
+            if let status {
                 VStack(alignment: .leading, spacing: 12) {
+                    if let error {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                     OverviewPanel(status: status)
                     ModelLoadingBar(proxy: status.proxy)
                     ModelsPanel(models: status.proxy.models)
                     ActiveQueriesPanel(proxy: status.proxy)
                     MemoryPanel(memory: status.memory)
-                    StatisticsPanel(status: status)
-                    SplashLogPanel()
+                    StatisticsPanel(
+                        status: status,
+                        statsRange: statsRange,
+                        onSelectRange: onSelectRange
+                    )
+                    SplashLogPanel(lines: splashLines, droppedLines: splashDroppedLines)
                 }
-            } else if let error = localServer.statusError {
+            } else if let error {
                 GlassPanel(title: "Status") {
                     Label("Server nicht erreichbar: \(error)", systemImage: "wifi.slash")
                         .foregroundStyle(.orange)
@@ -80,7 +96,6 @@ struct ServerStatusView: View {
                 }
             }
         }
-        .task { await localServer.pollStatus() }
     }
 }
 
@@ -498,13 +513,14 @@ struct MemoryPanel: View {
 // MARK: - Statistics
 
 struct StatisticsPanel: View {
-    @EnvironmentObject private var localServer: LocalServerViewModel
     let status: ServerStatus
+    let statsRange: String
+    let onSelectRange: (String) -> Void
 
     private var stats: StatsInfo? { status.proxy.stats ?? status.stats }
 
     private var selectedRange: StatsRange? {
-        localServer.statsRange == "session" ? stats?.session : stats?.overall
+        statsRange == "session" ? stats?.session : stats?.overall
     }
 
     var body: some View {
@@ -516,8 +532,8 @@ struct StatisticsPanel: View {
                     Text("Nach Modell").font(.subheadline.weight(.semibold))
                     Spacer()
                     Picker("Zeitraum", selection: Binding(
-                        get: { localServer.statsRange },
-                        set: { localServer.selectRange($0) }
+                        get: { statsRange },
+                        set: { onSelectRange($0) }
                     )) {
                         Text("Session").tag("session")
                         Text("Tag").tag("day")
@@ -740,27 +756,28 @@ struct StatisticsPanel: View {
 // MARK: - Splash log
 
 struct SplashLogPanel: View {
-    @EnvironmentObject private var localServer: LocalServerViewModel
+    let lines: [SplashLogLine]
+    let droppedLines: Int
 
     var body: some View {
         GlassPanel(title: "Splash-Log", subtitle: meta) {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(localServer.splashLines.enumerated()), id: \.offset) { index, entry in
+                        ForEach(Array(lines.enumerated()), id: \.offset) { index, entry in
                             Text(entry.line)
                                 .font(.caption.monospaced())
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .id(index)
                         }
-                        if localServer.splashLines.isEmpty {
+                        if lines.isEmpty {
                             Text("(keine Ausgabe)").font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
                     }
                 }
                 .frame(maxHeight: 260)
-                .onChange(of: localServer.splashLines.count) { _, newCount in
+                .onChange(of: lines.count) { _, newCount in
                     if newCount > 0 {
                         proxy.scrollTo(newCount - 1, anchor: .bottom)
                     }
@@ -770,8 +787,8 @@ struct SplashLogPanel: View {
     }
 
     private var meta: String {
-        let count = localServer.splashLines.count
-        let dropped = localServer.splashDroppedLines
+        let count = lines.count
+        let dropped = droppedLines
         return dropped > 0 ? "\(count) Zeilen (\(dropped) ältere verworfen)" : "\(count) Zeilen"
     }
 }

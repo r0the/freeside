@@ -95,25 +95,16 @@ struct DashboardView: View {
             GlassEffectContainer(spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {
                     header
-                    if let error = viewModel.errorMessage, viewModel.status == nil {
-                        Label(error, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    if let proxy = viewModel.status?.proxy {
-                        overview(proxy)
-                        models(proxy)
-                        stats(proxy)
-                    } else {
-                        ContentUnavailableView(
-                            "Server nicht erreichbar",
-                            systemImage: "wifi.slash",
-                            description: Text(viewModel.errorMessage ?? "Warte auf die erste Abfrage …")
-                        )
-                    }
+                    ServerStatusSections(
+                        status: viewModel.status,
+                        error: viewModel.errorMessage,
+                        statsRange: viewModel.statsRange,
+                        onSelectRange: { viewModel.selectRange($0) },
+                        splashLines: viewModel.splashLines,
+                        splashDroppedLines: viewModel.splashDroppedLines
+                    )
                 }
+                .frame(maxWidth: 900, alignment: .leading)
             }
             .padding()
         }
@@ -121,85 +112,31 @@ struct DashboardView: View {
     }
 
     private var header: some View {
-        HStack {
+        HStack(spacing: 8) {
             Circle()
                 .fill(viewModel.connectionState == .online ? .green : .gray)
                 .frame(width: 10, height: 10)
             Text(viewModel.connectionState == .online ? "Verbunden" : "Getrennt")
+            if let profile = viewModel.selectedProfile {
+                Text(profile.baseURL).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
             Spacer()
-            if let version = viewModel.health?.version {
-                Text("Server v\(version)").foregroundStyle(.secondary)
+            if let updated = viewModel.statusUpdatedAt {
+                Text("Aktualisiert \(formatClock(updated))").font(.caption).foregroundStyle(.secondary)
+            }
+            if let version = viewModel.health?.version ?? viewModel.status?.proxy.version {
+                Text("v\(version)").font(.caption).foregroundStyle(.secondary)
             }
             Button("Aktualisieren") {
-                Task { await viewModel.refresh() }
+                Task {
+                    await viewModel.refresh()
+                    await viewModel.refreshLog()
+                }
             }
             .buttonStyle(.glass)
             .disabled(viewModel.isRefreshing)
         }
-    }
-
-    private func overview(_ proxy: ProxyStatus) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Übersicht").font(.headline)
-            LabeledContent("Phase", value: proxy.phase ?? "–")
-            LabeledContent("Aktives Modell", value: proxy.currentModel ?? "–")
-            LabeledContent("Standardmodell", value: proxy.defaultModel ?? "–")
-            LabeledContent("Laufzeit", value: formatUptime(proxy.uptimeMs))
-            LabeledContent("Anfragen", value: "\(proxy.activeRequests ?? 0) aktiv · \(proxy.queuedRequests ?? 0) in Warteschlange")
-            if let pid = proxy.pid {
-                LabeledContent("PID", value: "\(pid)")
-            }
-        }
-        .padding()
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func models(_ proxy: ProxyStatus) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Modelle").font(.headline)
-            if proxy.models.isEmpty {
-                Text("Keine Modelle konfiguriert.").foregroundStyle(.secondary)
-            }
-            ForEach(proxy.models, id: \.identifier) { model in
-                HStack {
-                    Text(model.name)
-                    Spacer()
-                    if model.current == true {
-                        Label("aktiv", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    }
-                    if model.isDefault == true {
-                        Text("Standard").foregroundStyle(.secondary)
-                    }
-                    Text(model.state ?? "–")
-                        .foregroundStyle(.secondary)
-                    Text(availabilityText(model))
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding()
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func availabilityText(_ model: StatusModel) -> String {
-        guard let available = model.availability?.localAvailable else { return "" }
-        return available ? "lokal verfügbar" : "nicht heruntergeladen"
-    }
-
-    private func stats(_ proxy: ProxyStatus) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Statistik").font(.headline)
-            LabeledContent("Session", value: requestCount(proxy.stats?.session))
-            LabeledContent("Gesamt", value: requestCount(proxy.stats?.overall))
-        }
-        .padding()
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func requestCount(_ range: StatsRange?) -> String {
-        guard let count = range?.totals?.requests else { return "–" }
-        return "\(count) Anfragen"
     }
 }
 
