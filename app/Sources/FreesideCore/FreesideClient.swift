@@ -7,7 +7,7 @@ public actor FreesideClient {
     private let session: URLSession
 
     public init(session: URLSession = .shared) {
-        var config = session.configuration
+        let config = session.configuration
         config.timeoutIntervalForRequest = 5
         config.timeoutIntervalForResource = 10
         self.session = URLSession(configuration: config)
