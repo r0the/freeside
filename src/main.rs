@@ -653,6 +653,44 @@ fn bootstrap_agent(domain: &str, plist_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Neither the `bootstrap` exit code nor a single `launchctl list`
+/// sighting proves the service is up: `bootstrap` reports an error
+/// when the process exits transiently during startup (even though
+/// `KeepAlive` then respawns it), and a crash-looping service shows a
+/// pid briefly between retries. Wait for the same pid to stay alive
+/// for two seconds instead.
+fn wait_for_stable_pid(timeout: std::time::Duration) -> Option<i32> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut stable_since: Option<(i32, std::time::Instant)> = None;
+    while std::time::Instant::now() < deadline {
+        match loaded_pid().ok().flatten() {
+            Some(pid) => match stable_since {
+                Some((same, since)) if same == pid => {
+                    if since.elapsed() >= std::time::Duration::from_secs(2) {
+                        return Some(pid);
+                    }
+                }
+                _ => stable_since = Some((pid, std::time::Instant::now())),
+            },
+            None => stable_since = None,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    None
+}
+
+fn bootstrap_or_wait(domain: &str, plist_path: &Path) -> Result<()> {
+    let bootstrap_result = bootstrap_agent(domain, plist_path);
+    if let Some(pid) = wait_for_stable_pid(std::time::Duration::from_secs(6)) {
+        println!("Freeside service started ({LAUNCH_AGENT_LABEL}) (pid {pid})");
+        Ok(())
+    } else if let Err(err) = bootstrap_result {
+        Err(err)
+    } else {
+        bail!("Freeside service did not stay running; check ~/Library/Logs/Freeside/stderr.log")
+    }
+}
+
 fn service_start() -> Result<()> {
     let domain = launch_domain()?;
     if let Some(pid) = loaded_pid()? {
@@ -660,9 +698,7 @@ fn service_start() -> Result<()> {
         return Ok(());
     }
     let plist_path = ensure_plist()?;
-    bootstrap_agent(&domain, &plist_path)?;
-    println!("Freeside service started ({LAUNCH_AGENT_LABEL})");
-    Ok(())
+    bootstrap_or_wait(&domain, &plist_path)
 }
 
 fn service_stop() -> Result<()> {
@@ -685,8 +721,7 @@ fn service_restart() -> Result<()> {
         println!("Freeside service restarted ({LAUNCH_AGENT_LABEL})");
     } else {
         let plist_path = ensure_plist()?;
-        bootstrap_agent(&domain, &plist_path)?;
-        println!("Freeside service started ({LAUNCH_AGENT_LABEL})");
+        bootstrap_or_wait(&domain, &plist_path)?;
     }
     Ok(())
 }
