@@ -38,41 +38,32 @@ struct LocalServerView: View {
     }
 
     private var serviceCard: some View {
-        VStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             installationPanel
             runtimePanel
         }
+        .frame(maxWidth: 720, alignment: .leading)
     }
 
     private var installationPanel: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Installation").font(.headline)
-                statusRow(label: "Installiert", active: localServer.isInstalled)
-                Divider()
+        VStack(alignment: .leading, spacing: 10) {
+            panelHeader(
+                "Installation",
+                active: localServer.isInstalled,
+                statusText: localServer.isInstalled ? "Installiert" : "Nicht installiert"
+            )
+            VStack(alignment: .leading, spacing: 6) {
                 if let binary = localServer.binary {
-                    infoRow(label: "Binary", value: binary.url.path, monospaced: true)
-                    HStack {
-                        Text("Version").foregroundStyle(.secondary)
-                        Spacer()
-                        if let version = localServer.binaryVersion {
-                            Text("v\(version)")
-                                .font(.callout.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .glassEffect(.regular, in: Capsule())
-                        } else {
-                            Text("–").foregroundStyle(.secondary)
-                        }
-                    }
+                    infoRow("Binary", binary.url.path, monospaced: true)
+                    infoRow("Version", localServer.binaryVersion.map { "v\($0)" } ?? "–", monospaced: true)
                 } else {
-                    Text("Kein freeside-Binary gefunden.")
+                    Label("Kein freeside-Binary gefunden.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                 }
-                infoRow(label: "Config", value: localServer.configURL.path, monospaced: true)
-                infoRow(label: "Config vorhanden", value: localServer.configExists ? "ja" : "nein")
+                infoRow("Config", localServer.configURL.path, monospaced: true)
+                infoRow("Config vorhanden", localServer.configExists ? "ja" : "nein")
             }
-            Spacer()
+            Divider()
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
                     glassButton(
@@ -88,35 +79,22 @@ struct LocalServerView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var runtimePanel: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Betrieb").font(.headline)
-                statusRow(label: "Gestartet", active: localServer.isRunning)
-                if let pid = localServer.serviceStatus?.pid {
-                    infoRow(label: "PID", value: "\(pid)")
-                }
-                Divider()
-                Text("Diagnose").font(.headline)
-                if let report = localServer.doctorReport {
-                    Text(report.hasProblems ? "Probleme gefunden" : "Alles OK")
-                        .foregroundStyle(report.hasProblems ? .orange : .green)
-                    ForEach(report.checks, id: \.name) { check in
-                        HStack {
-                            Image(systemName: check.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundStyle(check.ok ? .green : .red)
-                            Text(check.detail)
-                        }
-                    }
-                } else {
-                    Text("Noch keine Diagnose gelaufen.").foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 10) {
+            panelHeader(
+                "Betrieb",
+                active: localServer.isRunning,
+                statusText: localServer.isRunning ? "Gestartet" : "Gestoppt"
+            )
+            if let pid = localServer.serviceStatus?.pid {
+                infoRow("PID", "\(pid)", monospaced: true)
             }
-            Spacer()
+            Divider()
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
                     glassButton(
@@ -134,29 +112,54 @@ struct LocalServerView: View {
                     ) { await localServer.stop() }
                 }
             }
+            Divider()
+            Text("Diagnose").font(.headline)
+            if let report = localServer.doctorReport {
+                Label(
+                    report.hasProblems ? "Probleme gefunden" : "Alles OK",
+                    systemImage: report.hasProblems ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                )
+                .foregroundStyle(report.hasProblems ? .orange : .green)
+                ForEach(report.checks, id: \.name) { check in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: check.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .foregroundStyle(check.ok ? .green : .red)
+                        Text(check.detail)
+                    }
+                }
+            } else {
+                Text("Noch keine Diagnose gelaufen.").foregroundStyle(.secondary)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private func infoRow(label: String, value: String, monospaced: Bool = false) -> some View {
-        HStack {
-            Text(label).foregroundStyle(.secondary)
+    private func panelHeader(_ title: String, active: Bool, statusText: String) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(active ? Color.green : Color.secondary.opacity(0.5))
+                .frame(width: 9, height: 9)
+            Text(title).font(.headline)
+            Text(statusText)
+                .font(.callout)
+                .foregroundStyle(.secondary)
             Spacer()
+        }
+    }
+
+    private func infoRow(_ label: String, _ value: String, monospaced: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .frame(width: 130, alignment: .leading)
             Text(value)
                 .font(monospaced ? .callout.monospaced() : .callout)
                 .lineLimit(1)
                 .truncationMode(.middle)
-        }
-    }
-
-    private func statusRow(label: String, active: Bool) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(active ? .green : .gray)
-                .frame(width: 8, height: 8)
-            Text("\(label): \(active ? "ja" : "nein")")
-                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
         }
     }
 
