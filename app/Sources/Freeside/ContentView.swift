@@ -15,45 +15,16 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $selection) {
-                Section("Server") {
-                    Label("Lokaler Server", systemImage: "server.rack")
-                        .tag(SidebarSelection.server)
-                }
-                Section("Profile") {
-                    ForEach(viewModel.profiles) { profile in
-                        VStack(alignment: .leading) {
-                            Text(profile.name)
-                            Text(profile.baseURL)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .tag(SidebarSelection.profile(profile.id))
-                        .contextMenu {
-                            Button("Löschen", role: .destructive) { deletingProfile = profile }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Freeside")
-            .toolbar {
-                ToolbarItem {
-                    Button {
-                        showingAddProfile = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel("Profil hinzufügen")
-                }
-            }
+            sidebar
+                .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
         } detail: {
             switch selection {
             case .server:
                 LocalServerView()
             case .profile(let id):
-                if let profile = viewModel.profiles.first(where: { $0.id == id }) {
+                if viewModel.profiles.contains(where: { $0.id == id }) {
                     DashboardView()
-                        .onAppear { viewModel.selectProfile(profile.id) }
+                        .id(id)
                 } else {
                     ContentUnavailableView("Profil nicht gefunden", systemImage: "questionmark.circle")
                 }
@@ -65,6 +36,9 @@ struct ContentView: View {
             AddProfileView { name, baseURL, kind in
                 if viewModel.addProfile(name: name, baseURL: baseURL, kind: kind) {
                     showingAddProfile = false
+                    if let id = viewModel.selectedProfileID {
+                        selection = .profile(id)
+                    }
                 }
             }
         }
@@ -77,12 +51,215 @@ struct ContentView: View {
             presenting: deletingProfile
         ) { profile in
             Button("Löschen", role: .destructive) {
+                let wasSelected = selection == .profile(profile.id)
                 viewModel.deleteProfile(profile.id)
+                if wasSelected, let next = viewModel.selectedProfile {
+                    selection = .profile(next.id)
+                }
                 deletingProfile = nil
             }
             Button("Abbrechen", role: .cancel) { deletingProfile = nil }
         } message: { profile in
             Text("\(profile.name) (\(profile.baseURL)) wird aus der Liste entfernt.")
+        }
+        .onChange(of: selection) { _, newValue in
+            if case .profile(let id) = newValue {
+                viewModel.selectProfile(id)
+            }
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    sidebarHeader("Server", count: nil)
+                    SidebarServerRow(
+                        isInstalled: localServer.isInstalled,
+                        isRunning: localServer.isRunning
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        selection == .server ? Color.accentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture { selection = .server }
+
+                    sidebarHeader("Profile", count: viewModel.profiles.count)
+                        .padding(.top, 6)
+
+                    ForEach(viewModel.profiles) { profile in
+                        SidebarProfileRow(
+                            profile: profile,
+                            isSelected: selection == .profile(profile.id),
+                            isOnline: viewModel.selectedProfileID == profile.id
+                                && viewModel.connectionState == .online,
+                            onDelete: { deletingProfile = profile }
+                        )
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            selection == .profile(profile.id) ? Color.accentColor.opacity(0.16) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .onTapGesture { selection = .profile(profile.id) }
+                        .contextMenu {
+                            Button("Löschen", systemImage: "trash", role: .destructive) {
+                                deletingProfile = profile
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(.hidden)
+
+            Divider()
+            Button {
+                showingAddProfile = true
+            } label: {
+                Label("Profil hinzufügen", systemImage: "plus")
+                    .font(.callout.weight(.medium))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.glass)
+            .accessibilityLabel("Profil hinzufügen")
+            .padding(10)
+        }
+        .navigationTitle("Freeside")
+    }
+
+    private func sidebarHeader(_ title: String, count: Int?) -> some View {
+        HStack {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+                .kerning(0.4)
+            Spacer()
+            if let count {
+                Text("\(count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+}
+
+private struct SidebarIcon: View {
+    let systemImage: String
+    let tint: Color
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: 30, height: 30)
+            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+private struct SidebarServerRow: View {
+    let isInstalled: Bool
+    let isRunning: Bool
+
+    private var subtitle: String {
+        if isRunning { return "Gestartet" }
+        return isInstalled ? "Gestoppt" : "Nicht installiert"
+    }
+
+    private var statusColor: Color {
+        if isRunning { return .green }
+        return isInstalled ? .orange : .secondary
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SidebarIcon(systemImage: "server.rack", tint: .indigo)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Lokaler Server")
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel(subtitle)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SidebarProfileRow: View {
+    let profile: ServerProfile
+    let isSelected: Bool
+    let isOnline: Bool
+    let onDelete: () -> Void
+    @State private var isHovering = false
+
+    private var tint: Color {
+        profile.kind == .local ? .blue : .purple
+    }
+
+    private var icon: String {
+        profile.kind == .local ? "desktopcomputer" : "globe"
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SidebarIcon(systemImage: icon, tint: tint)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(profile.name)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(profile.baseURL)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 4)
+            if isOnline {
+                Circle()
+                    .fill(.green)
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel("Verbunden")
+            }
+            if isHovering || isSelected {
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Profil löschen")
+                .accessibilityLabel("\(profile.name) löschen")
+                .transition(.opacity)
+            }
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovering = hovering
+            }
         }
     }
 }

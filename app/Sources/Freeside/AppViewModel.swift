@@ -73,18 +73,25 @@ final class AppViewModel: ObservableObject {
 
     func refresh() async {
         guard let profile = selectedProfile else { return }
+        let profileID = profile.id
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            if selectedProfileID == profileID { isRefreshing = false }
+        }
         do {
-            health = try await client.health(for: profile)
-            let next = try await client.status(for: profile, range: apiRange)
-            status = next
+            let nextHealth = try await client.health(for: profile)
+            let nextStatus = try await client.status(for: profile, range: apiRange)
+            // Discard responses that arrive after the user switched profiles.
+            guard selectedProfileID == profileID, !Task.isCancelled else { return }
+            health = nextHealth
+            status = nextStatus
             statusUpdatedAt = Date()
             errorMessage = nil
-            if let instance = next.splashLog?.instanceId, instance != logInstanceId {
+            if let instance = nextStatus.splashLog?.instanceId, instance != logInstanceId {
                 resetLog()
             }
         } catch {
+            guard selectedProfileID == profileID, !Task.isCancelled else { return }
             status = nil
             errorMessage = error.localizedDescription
         }
@@ -99,9 +106,11 @@ final class AppViewModel: ObservableObject {
 
     func refreshLog() async {
         guard let profile = selectedProfile, status != nil else { return }
+        let profileID = profile.id
         do {
             for _ in 0..<60 {
                 let page = try await client.splashLog(for: profile, after: logLastSeq)
+                guard selectedProfileID == profileID, !Task.isCancelled else { return }
                 if let instance = page.instanceId, instance != logInstanceId {
                     resetLog()
                     logInstanceId = instance
