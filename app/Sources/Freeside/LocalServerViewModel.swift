@@ -11,6 +11,7 @@ final class LocalServerViewModel: ObservableObject {
     @Published var configExists = false
     @Published var message: String?
     @Published var isBusy = false
+    @Published var lastRefreshedAt: Date?
     @Published var setupSteps: [String] = []
 
     private var service: LocalService?
@@ -40,6 +41,7 @@ final class LocalServerViewModel: ObservableObject {
         serviceStatus = try? await service.status()
         configExists = FileManager.default.fileExists(atPath: configURL.path)
         doctorReport = try? await service.doctor()
+        lastRefreshedAt = Date()
     }
 
     private func perform(_ label: String, _ operation: () async throws -> String) async {
@@ -54,7 +56,9 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     func install() async {
-        await perform("Installation") { try await self.service?.install() ?? "Kein Binary gefunden." }
+        // Force so pressing Installieren always refreshes the installed
+        // binary and plist instead of failing on an existing plist.
+        await perform("Installation") { try await self.service?.install(force: true) ?? "Kein Binary gefunden." }
     }
 
     func start() async {

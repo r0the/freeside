@@ -7,9 +7,16 @@ struct LocalServerView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if let lastRefreshedAt = localServer.lastRefreshedAt {
+                    Text("Zuletzt aktualisiert: \(lastRefreshedAt.formatted(date: .omitted, time: .standard))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if let message = localServer.message {
                     Label(message, systemImage: "info.circle")
-                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                 }
                 binaryCard
                 serviceCard
@@ -59,12 +66,16 @@ struct LocalServerView: View {
             }
             HStack {
                 Button("Installieren") { Task { await localServer.install() } }
+                    .disabled(localServer.isBusy || localServer.binary == nil)
                 Button("Starten") { Task { await localServer.start() } }
+                    .disabled(localServer.isBusy || localServer.binary == nil || localServer.isRunning)
                 Button("Neustarten") { Task { await localServer.restart() } }
+                    .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isRunning)
                 Button("Beenden") { Task { await localServer.stop() } }
+                    .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isRunning)
                 Button("Deinstallieren", role: .destructive) { Task { await localServer.uninstall() } }
+                    .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isInstalled)
             }
-            .disabled(localServer.isBusy || localServer.binary == nil)
         }
         .padding()
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))

@@ -235,7 +235,16 @@ public actor LocalService {
             let stderrPipe = Pipe()
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
+            // A hung helper process must not wedge the UI (buttons stay
+            // enabled via isBusy only while an action actually runs).
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            timer.schedule(deadline: .now() + 15)
+            timer.setEventHandler { [weak process] in
+                process?.terminate()
+            }
+            timer.resume()
             process.terminationHandler = { process in
+                timer.cancel()
                 let stdout = String(
                     decoding: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 let stderr = String(
@@ -246,6 +255,7 @@ public actor LocalService {
             do {
                 try process.run()
             } catch {
+                timer.cancel()
                 continuation.resume(throwing: FreesideError.unreachable(error.localizedDescription))
             }
         }
