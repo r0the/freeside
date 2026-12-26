@@ -11,7 +11,7 @@ mod stats;
 mod transform;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use config::{Config, resolve_config_path};
 use logger::Logger;
 use manager::Manager;
@@ -42,12 +42,22 @@ enum Command {
     /// Proxy starten
     Serve,
     /// Check configuration and environment
-    Doctor,
+    Doctor {
+        /// Output format (human text for terminals, JSON for machines)
+        #[arg(long, value_enum, default_value_t = DoctorFormat::Human)]
+        format: DoctorFormat,
+    },
     /// Manage the LaunchAgent (macOS)
     Service {
         #[command(subcommand)]
         action: ServiceCommand,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DoctorFormat {
+    Human,
+    Json,
 }
 
 #[derive(Subcommand, Debug)]
@@ -58,6 +68,16 @@ enum ServiceCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Start the LaunchAgent (bootstrap if not loaded)
+    Start,
+    /// Stop the LaunchAgent (bootout if loaded)
+    Stop,
+    /// Restart the LaunchAgent
+    Restart,
+    /// Show whether the LaunchAgent is loaded
+    Status,
+    /// Remove the LaunchAgent (keeps configuration and state)
+    Uninstall,
 }
 
 fn main() {
@@ -67,7 +87,7 @@ fn main() {
         Command::Serve => tokio::runtime::Runtime::new()
             .context("Tokio-Runtime starten")
             .and_then(|rt| rt.block_on(serve(config_path))),
-        Command::Doctor => doctor(config_path),
+        Command::Doctor { format } => doctor(config_path, format),
         Command::Service { action } => service(config_path, action),
     };
     if let Err(err) = result {
@@ -279,8 +299,145 @@ async fn wait_for_shutdown() {
     }
 }
 
-fn doctor(config_path: PathBuf) -> Result<()> {
+/// One doctor check. `detail` is the human-readable success line, or the
+/// problem description when `ok` is false.
+struct DoctorCheck {
+    name: &'static str,
+    ok: bool,
+    detail: String,
+}
+
+struct DoctorReport {
+    cfg: Config,
+    checks: Vec<DoctorCheck>,
+    problems: Vec<String>,
+}
+
+fn doctor(config_path: PathBuf, format: DoctorFormat) -> Result<()> {
+    let report = run_doctor_checks(config_path)?;
+    match format {
+        DoctorFormat::Human => print_doctor_human(&report),
+        DoctorFormat::Json => println!("{}", serde_json::to_string_pretty(&doctor_json(&report))?),
+    }
+    if report.problems.is_empty() {
+        Ok(())
+    } else {
+        for p in &report.problems {
+            eprintln!("Problem: {p}");
+        }
+        bail!("{} problem(s) found", report.problems.len())
+    }
+}
+
+fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
     let cfg = Config::load(&config_path)?;
+    let mut checks: Vec<DoctorCheck> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    let mut record = |name: &'static str, ok: bool, detail: String| {
+        if !ok {
+            problems.push(detail.clone());
+        }
+        checks.push(DoctorCheck { name, ok, detail });
+    };
+
+    match resolve_command(&cfg.splash.command) {
+        Some(path) => record(
+            "splash-binary",
+            true,
+            format!("Splash-Binary: {}", path.display()),
+        ),
+        None => record(
+            "splash-binary",
+            false,
+            format!(
+                "Splash program '{}' not found or not executable",
+                cfg.splash.command
+            ),
+        ),
+    }
+
+    for (name, label, path) in [
+        (
+            "state-directory",
+            "State directory",
+            cfg.splash.state_file.parent(),
+        ),
+        (
+            "log-directory",
+            "Log directory",
+            cfg.splash.log_file.as_deref().and_then(Path::parent),
+        ),
+    ] {
+        if let Some(dir) = path {
+            match std::fs::create_dir_all(dir) {
+                Ok(()) => record(name, true, format!("{label}: {}", dir.display())),
+                Err(e) => record(
+                    name,
+                    false,
+                    format!("Cannot create {label} {}: {e}", dir.display()),
+                ),
+            }
+        }
+    }
+
+    let local_addr: SocketAddr = format!("{}:{}", cfg.listen.host, cfg.listen.port)
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], cfg.listen.port)));
+    match std::net::TcpListener::bind(local_addr) {
+        Ok(_) => record(
+            "local-port",
+            true,
+            format!("Port {}: free", cfg.listen.port),
+        ),
+        Err(e) => record(
+            "local-port",
+            false,
+            format!(
+                "Local port {} is in use or cannot be bound: {e}",
+                cfg.listen.port
+            ),
+        ),
+    }
+    if cfg.wireguard.enabled {
+        let wg_addr: SocketAddr = format!("{}:{}", cfg.wireguard.bind, cfg.wireguard.port)
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], cfg.wireguard.port)));
+        match std::net::TcpListener::bind(wg_addr) {
+            Ok(_) => record(
+                "wireguard-port",
+                true,
+                format!("WireGuard port {}: free", cfg.wireguard.port),
+            ),
+            Err(e) => record(
+                "wireguard-port",
+                false,
+                format!(
+                    "WireGuard port {} is in use or cannot be bound: {e}",
+                    cfg.wireguard.port
+                ),
+            ),
+        }
+    }
+
+    record(
+        "splash-api-key",
+        true,
+        if cfg.splash.api_key.is_none() {
+            "Splash API key: not set (no Authorization header toward Splash)".to_string()
+        } else {
+            "Splash API key: set (internal, never logged)".to_string()
+        },
+    );
+
+    Ok(DoctorReport {
+        cfg,
+        checks,
+        problems,
+    })
+}
+
+fn print_doctor_human(report: &DoctorReport) {
+    let cfg = &report.cfg;
     println!("Configuration: {}", cfg.config_path.display());
     println!("Version:       {}", env!("CARGO_PKG_VERSION"));
     println!("Local listen:  {}:{}", cfg.listen.host, cfg.listen.port);
@@ -317,70 +474,60 @@ fn doctor(config_path: PathBuf) -> Result<()> {
             }
         );
     }
-
-    let mut problems: Vec<String> = Vec::new();
-
-    match resolve_command(&cfg.splash.command) {
-        Some(path) => println!("Splash-Binary: {}", path.display()),
-        None => problems.push(format!(
-            "Splash program '{}' not found or not executable",
-            cfg.splash.command
-        )),
-    }
-
-    for (label, path) in [
-        ("State directory", cfg.splash.state_file.parent()),
-        (
-            "Log directory",
-            cfg.splash.log_file.as_deref().and_then(Path::parent),
-        ),
-    ] {
-        if let Some(dir) = path {
-            match std::fs::create_dir_all(dir) {
-                Ok(()) => println!("{label}: {}", dir.display()),
-                Err(e) => problems.push(format!("Cannot create {label} {}: {e}", dir.display())),
-            }
+    for check in &report.checks {
+        if check.ok {
+            println!("{}", check.detail);
         }
     }
-
-    let local_addr: SocketAddr = format!("{}:{}", cfg.listen.host, cfg.listen.port)
-        .parse()
-        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], cfg.listen.port)));
-    match std::net::TcpListener::bind(local_addr) {
-        Ok(_) => println!("Port {}: free", cfg.listen.port),
-        Err(e) => problems.push(format!(
-            "Local port {} is in use or cannot be bound: {e}",
-            cfg.listen.port
-        )),
-    }
-    if cfg.wireguard.enabled {
-        let wg_addr: SocketAddr = format!("{}:{}", cfg.wireguard.bind, cfg.wireguard.port)
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], cfg.wireguard.port)));
-        match std::net::TcpListener::bind(wg_addr) {
-            Ok(_) => println!("WireGuard port {}: free", cfg.wireguard.port),
-            Err(e) => problems.push(format!(
-                "WireGuard port {} is in use or cannot be bound: {e}",
-                cfg.wireguard.port
-            )),
-        }
-    }
-
-    if cfg.splash.api_key.is_none() {
-        println!("Splash API key: not set (no Authorization header toward Splash)");
-    } else {
-        println!("Splash API key: set (internal, never logged)");
-    }
-
-    if problems.is_empty() {
+    if report.problems.is_empty() {
         println!("Status: OK");
-        Ok(())
-    } else {
-        for p in &problems {
-            eprintln!("Problem: {p}");
-        }
-        bail!("{} problem(s) found", problems.len())
     }
+}
+
+fn doctor_json(report: &DoctorReport) -> serde_json::Value {
+    let cfg = &report.cfg;
+    let wireguard = if cfg.wireguard.enabled {
+        let cidrs: Vec<String> = cfg
+            .wireguard
+            .allowed
+            .iter()
+            .map(|c| {
+                let ip = std::net::Ipv4Addr::from(c.network);
+                format!("{ip}/{}", c.prefix)
+            })
+            .collect();
+        Some(json!({
+            "enabled": true,
+            "bind": cfg.wireguard.bind,
+            "port": cfg.wireguard.port,
+            "allowedCidrs": cidrs,
+        }))
+    } else {
+        Some(json!({ "enabled": false }))
+    };
+    json!({
+        "status": if report.problems.is_empty() { "ok" } else { "problems" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "configPath": cfg.config_path,
+        "listen": { "host": cfg.listen.host, "port": cfg.listen.port },
+        "wireguard": wireguard,
+        "splash": {
+            "command": cfg.splash.command,
+            "port": cfg.splash.port,
+            "apiKeySet": cfg.splash.api_key.is_some(),
+        },
+        "models": cfg.models.iter().map(|m| json!({
+            "name": m.name,
+            "id": m.id,
+            "default": m.key == cfg.default_model,
+        })).collect::<Vec<_>>(),
+        "checks": report.checks.iter().map(|c| json!({
+            "name": c.name,
+            "ok": c.ok,
+            "detail": c.detail,
+        })).collect::<Vec<_>>(),
+        "problems": report.problems,
+    })
 }
 
 fn resolve_command(command: &str) -> Option<PathBuf> {
@@ -414,15 +561,173 @@ fn xml_escape(input: &str) -> String {
         .replace('"', "&quot;")
 }
 
+const LAUNCH_AGENT_LABEL: &str = "dev.freeside";
+
+fn launch_agent_plist_path() -> PathBuf {
+    config::expand_home("~/Library/LaunchAgents").join(format!("{LAUNCH_AGENT_LABEL}.plist"))
+}
+
+fn launch_domain() -> Result<String> {
+    let out = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .context("determine current uid via `id -u`")?;
+    if !out.status.success() {
+        bail!("`id -u` failed");
+    }
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if uid.is_empty() {
+        bail!("`id -u` returned no uid");
+    }
+    Ok(format!("gui/{uid}"))
+}
+
+fn run_launchctl(args: &[&str]) -> Result<std::process::Output> {
+    std::process::Command::new("launchctl")
+        .args(args)
+        .output()
+        .with_context(|| format!("run `launchctl {}`", args.join(" ")))
+}
+
+fn require_launchctl_success(out: &std::process::Output, what: &str) -> Result<()> {
+    if out.status.success() {
+        Ok(())
+    } else {
+        bail!(
+            "`launchctl {what}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+    }
+}
+
+/// PID of the loaded agent, or `None` when it is not loaded.
+fn loaded_pid() -> Result<Option<i32>> {
+    let out = run_launchctl(&["list"])?;
+    require_launchctl_success(&out, "list")?;
+    Ok(parse_launchctl_list(
+        &String::from_utf8_lossy(&out.stdout),
+        LAUNCH_AGENT_LABEL,
+    ))
+}
+
+fn parse_launchctl_list(output: &str, label: &str) -> Option<i32> {
+    output.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let pid = parts.next()?;
+        let _status = parts.next()?;
+        let entry_label = parts.next()?;
+        if entry_label == label {
+            pid.parse::<i32>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn ensure_plist() -> Result<PathBuf> {
+    let plist_path = launch_agent_plist_path();
+    if !plist_path.exists() {
+        bail!(
+            "LaunchAgent plist not found at {} – run `freeside service install` first",
+            plist_path.display()
+        );
+    }
+    Ok(plist_path)
+}
+
+fn bootstrap_agent(domain: &str, plist_path: &Path) -> Result<()> {
+    let out = run_launchctl(&["bootstrap", domain, &plist_path.to_string_lossy()])?;
+    require_launchctl_success(&out, "bootstrap")?;
+    Ok(())
+}
+
+fn service_start() -> Result<()> {
+    let domain = launch_domain()?;
+    if let Some(pid) = loaded_pid()? {
+        println!("Freeside service already loaded (pid {pid})");
+        return Ok(());
+    }
+    let plist_path = ensure_plist()?;
+    bootstrap_agent(&domain, &plist_path)?;
+    println!("Freeside service started ({LAUNCH_AGENT_LABEL})");
+    Ok(())
+}
+
+fn service_stop() -> Result<()> {
+    let domain = launch_domain()?;
+    if loaded_pid()?.is_none() {
+        println!("Freeside service is not loaded");
+        return Ok(());
+    }
+    let out = run_launchctl(&["bootout", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])?;
+    require_launchctl_success(&out, "bootout")?;
+    println!("Freeside service stopped ({LAUNCH_AGENT_LABEL})");
+    Ok(())
+}
+
+fn service_restart() -> Result<()> {
+    let domain = launch_domain()?;
+    if loaded_pid()?.is_some() {
+        let out = run_launchctl(&["kickstart", "-k", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])?;
+        require_launchctl_success(&out, "kickstart")?;
+        println!("Freeside service restarted ({LAUNCH_AGENT_LABEL})");
+    } else {
+        let plist_path = ensure_plist()?;
+        bootstrap_agent(&domain, &plist_path)?;
+        println!("Freeside service started ({LAUNCH_AGENT_LABEL})");
+    }
+    Ok(())
+}
+
+fn service_status(config_path: &Path) -> Result<()> {
+    let plist_path = launch_agent_plist_path();
+    println!("Configuration: {}", config_path.display());
+    println!("Plist:         {}", plist_path.display());
+    match loaded_pid()? {
+        Some(pid) => {
+            println!("Loaded:        yes (pid {pid})");
+            println!("Status:        running");
+        }
+        None => {
+            println!("Loaded:        no");
+            println!("Status:        not running");
+        }
+    }
+    Ok(())
+}
+
+fn service_uninstall() -> Result<()> {
+    let domain = launch_domain()?;
+    if loaded_pid()?.is_some() {
+        let out = run_launchctl(&["bootout", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])?;
+        require_launchctl_success(&out, "bootout")?;
+    }
+    let plist_path = launch_agent_plist_path();
+    if plist_path.exists() {
+        std::fs::remove_file(&plist_path)
+            .with_context(|| format!("remove {}", plist_path.display()))?;
+        println!("Removed LaunchAgent plist: {}", plist_path.display());
+    } else {
+        println!("No LaunchAgent plist found at {}", plist_path.display());
+    }
+    println!("Configuration and state files were kept.");
+    Ok(())
+}
+
 fn service(config_path: PathBuf, action: ServiceCommand) -> Result<()> {
     match action {
+        ServiceCommand::Start => service_start(),
+        ServiceCommand::Stop => service_stop(),
+        ServiceCommand::Restart => service_restart(),
+        ServiceCommand::Status => service_status(&config_path),
+        ServiceCommand::Uninstall => service_uninstall(),
         ServiceCommand::Install { force } => {
             let cfg = Config::load(&config_path)?;
             let cfg_abs =
                 std::fs::canonicalize(&cfg.config_path).unwrap_or_else(|_| cfg.config_path.clone());
             let exe = std::env::current_exe().context("determine own binary path")?;
             let plist_dir = config::expand_home("~/Library/LaunchAgents");
-            let plist_path = plist_dir.join("dev.freeside.plist");
+            let plist_path = launch_agent_plist_path();
             if plist_path.exists() && !force {
                 bail!(
                     "{} already exists (use --force to overwrite)",
@@ -471,5 +776,46 @@ fn service(config_path: PathBuf, action: ServiceCommand) -> Result<()> {
             println!("  launchctl bootout gui/$(id -u)/dev.freeside");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_loaded_pid_from_launchctl_list() {
+        let output = "PID\tStatus\tLabel\n-\t0\tcom.apple.example\n1234\t0\tdev.freeside\n-\t1\tother.service\n";
+        assert_eq!(parse_launchctl_list(output, LAUNCH_AGENT_LABEL), Some(1234));
+    }
+
+    #[test]
+    fn launchctl_list_without_agent_returns_none() {
+        assert_eq!(
+            parse_launchctl_list("PID\tStatus\tLabel\n-\t0\tother\n", LAUNCH_AGENT_LABEL),
+            None
+        );
+        assert_eq!(parse_launchctl_list("", LAUNCH_AGENT_LABEL), None);
+    }
+
+    #[test]
+    fn launchctl_list_with_unparseable_pid_returns_none() {
+        assert_eq!(
+            parse_launchctl_list(
+                "PID\tStatus\tLabel\nPID\t0\tdev.freeside\n",
+                LAUNCH_AGENT_LABEL
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn plist_path_uses_agent_label() {
+        assert_eq!(
+            launch_agent_plist_path()
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("dev.freeside.plist")
+        );
     }
 }
