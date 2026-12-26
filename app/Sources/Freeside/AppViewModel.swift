@@ -11,6 +11,7 @@ final class AppViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var isRefreshing = false
 
+    let localServer = LocalServerViewModel()
     private let client = FreesideClient()
     private let storeURL: URL
     private var pollTask: Task<Void, Never>?

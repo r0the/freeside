@@ -10,6 +10,7 @@ struct FreesideApp: App {
         WindowGroup("Freeside") {
             ContentView()
                 .environmentObject(viewModel)
+                .environmentObject(viewModel.localServer)
         }
         MenuBarExtra {
             MenuBarContent()

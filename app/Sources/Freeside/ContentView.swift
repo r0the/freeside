@@ -1,26 +1,41 @@
 import FreesideCore
 import SwiftUI
 
+enum SidebarSelection: Hashable {
+    case server
+    case profile(UUID)
+}
+
 struct ContentView: View {
     @EnvironmentObject private var viewModel: AppViewModel
+    @EnvironmentObject private var localServer: LocalServerViewModel
+    @State private var selection: SidebarSelection? = .server
     @State private var showingAddProfile = false
     @State private var deletingProfile: ServerProfile?
 
     var body: some View {
         NavigationSplitView {
-            List(viewModel.profiles, id: \.id, selection: $viewModel.selectedProfileID) { profile in
-                VStack(alignment: .leading) {
-                    Text(profile.name)
-                    Text(profile.baseURL)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            List(selection: $selection) {
+                Section("Server") {
+                    Label("Lokaler Server", systemImage: "server.rack")
+                        .tag(SidebarSelection.server)
                 }
-                .tag(profile.id)
-                .contextMenu {
-                    Button("Löschen", role: .destructive) { deletingProfile = profile }
+                Section("Profile") {
+                    ForEach(viewModel.profiles) { profile in
+                        VStack(alignment: .leading) {
+                            Text(profile.name)
+                            Text(profile.baseURL)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .tag(SidebarSelection.profile(profile.id))
+                        .contextMenu {
+                            Button("Löschen", role: .destructive) { deletingProfile = profile }
+                        }
+                    }
                 }
             }
-            .navigationTitle("Server")
+            .navigationTitle("Freeside")
             .toolbar {
                 ToolbarItem {
                     Button {
@@ -28,11 +43,23 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .accessibilityLabel("Server hinzufügen")
+                    .accessibilityLabel("Profil hinzufügen")
                 }
             }
         } detail: {
-            DashboardView()
+            switch selection {
+            case .server:
+                LocalServerView()
+            case .profile(let id):
+                if let profile = viewModel.profiles.first(where: { $0.id == id }) {
+                    DashboardView()
+                        .onAppear { viewModel.selectProfile(profile.id) }
+                } else {
+                    ContentUnavailableView("Profil nicht gefunden", systemImage: "questionmark.circle")
+                }
+            case nil:
+                ContentUnavailableView("Wähle einen Eintrag", systemImage: "sidebar.left")
+            }
         }
         .sheet(isPresented: $showingAddProfile) {
             AddProfileView { name, baseURL, kind in

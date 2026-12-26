@@ -9,10 +9,15 @@ VERSION="${1:-0.1.0}"
 APP_DIR="build/Freeside.app"
 
 swift build -c release --product Freeside
+cargo build --release --manifest-path ../Cargo.toml
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp ".build/release/Freeside" "$APP_DIR/Contents/MacOS/Freeside"
+# Embedded server binary (installed by the app's first-run setup) and
+# the config template it is seeded from.
+cp ../target/release/freeside "$APP_DIR/Contents/Resources/freeside"
+cp ../config.example.json "$APP_DIR/Contents/Resources/config.example.json"
 sed -e "s/\$(MARKETING_VERSION)/$VERSION/" \
     -e "s/\$(CURRENT_PROJECT_VERSION)/$VERSION/" \
     -e "s/\$(DEVELOPMENT_LANGUAGE)/en/" \
