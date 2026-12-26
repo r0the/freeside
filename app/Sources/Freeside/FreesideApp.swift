@@ -7,7 +7,7 @@ struct FreesideApp: App {
     @StateObject private var viewModel = AppViewModel()
 
     var body: some Scene {
-        WindowGroup("Freeside") {
+        WindowGroup("Freeside", id: "main") {
             ContentView()
                 .environmentObject(viewModel)
                 .environmentObject(viewModel.localServer)
@@ -24,6 +24,7 @@ struct FreesideApp: App {
 
 struct MenuBarContent: View {
     @EnvironmentObject private var viewModel: AppViewModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -42,6 +43,7 @@ struct MenuBarContent: View {
                 Task { await viewModel.refresh() }
             }
             Button("Freeside öffnen") {
+                openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
             }
         }
