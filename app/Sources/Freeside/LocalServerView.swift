@@ -19,9 +19,7 @@ struct LocalServerView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    binaryCard
                     serviceCard
-                    doctorCard
                 }
             }
             .padding()
@@ -39,23 +37,6 @@ struct LocalServerView: View {
         }
     }
 
-    private var binaryCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Binary").font(.headline)
-            if let binary = localServer.binary {
-                LabeledContent("Pfad", value: binary.url.path)
-                LabeledContent("Version", value: localServer.binaryVersion ?? "–")
-            } else {
-                Text("Kein freeside-Binary gefunden.")
-                    .foregroundStyle(.orange)
-            }
-            LabeledContent("Config", value: localServer.configURL.path)
-            LabeledContent("Config vorhanden", value: localServer.configExists ? "ja" : "nein")
-        }
-        .padding()
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
     private var serviceCard: some View {
         VStack(spacing: 12) {
             installationPanel
@@ -64,57 +45,82 @@ struct LocalServerView: View {
     }
 
     private var installationPanel: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
                 Text("Installation").font(.headline)
-                statusRow(label: "Installiert", active: localServer.isInstalled)
-            }
-            Spacer()
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    glassButton(
-                        "Installieren",
-                        isPrimary: !localServer.isInstalled,
-                        disabled: localServer.isBusy || localServer.binary == nil || localServer.isInstalled
-                    ) { await localServer.install() }
-                    glassButton(
-                        "Deinstallieren",
-                        role: .destructive,
-                        disabled: localServer.isBusy || localServer.binary == nil || !localServer.isInstalled
-                    ) { await localServer.uninstall() }
+                Spacer()
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        glassButton(
+                            "Installieren",
+                            isPrimary: !localServer.isInstalled,
+                            disabled: localServer.isBusy || localServer.binary == nil || localServer.isInstalled
+                        ) { await localServer.install() }
+                        glassButton(
+                            "Deinstallieren",
+                            role: .destructive,
+                            disabled: localServer.isBusy || localServer.binary == nil || !localServer.isInstalled
+                        ) { await localServer.uninstall() }
+                    }
                 }
             }
+            statusRow(label: "Installiert", active: localServer.isInstalled)
+            Divider()
+            if let binary = localServer.binary {
+                LabeledContent("Binary", value: binary.url.path)
+                LabeledContent("Version", value: localServer.binaryVersion ?? "–")
+            } else {
+                Text("Kein freeside-Binary gefunden.")
+                    .foregroundStyle(.orange)
+            }
+            LabeledContent("Config", value: localServer.configURL.path)
+            LabeledContent("Config vorhanden", value: localServer.configExists ? "ja" : "nein")
         }
         .padding(12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var runtimePanel: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
                 Text("Betrieb").font(.headline)
-                statusRow(label: "Gestartet", active: localServer.isRunning)
-                if let pid = localServer.serviceStatus?.pid {
-                    Text("PID \(pid)").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        glassButton(
+                            "Starten",
+                            isPrimary: localServer.isInstalled && !localServer.isRunning,
+                            disabled: localServer.isBusy || localServer.binary == nil || !localServer.isInstalled || localServer.isRunning
+                        ) { await localServer.start() }
+                        glassButton(
+                            "Neustarten",
+                            disabled: localServer.isBusy || localServer.binary == nil || !localServer.isRunning
+                        ) { await localServer.restart() }
+                        glassButton(
+                            "Beenden",
+                            disabled: localServer.isBusy || localServer.binary == nil || !localServer.isRunning
+                        ) { await localServer.stop() }
+                    }
                 }
             }
-            Spacer()
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    glassButton(
-                        "Starten",
-                        isPrimary: localServer.isInstalled && !localServer.isRunning,
-                        disabled: localServer.isBusy || localServer.binary == nil || !localServer.isInstalled || localServer.isRunning
-                    ) { await localServer.start() }
-                    glassButton(
-                        "Neustarten",
-                        disabled: localServer.isBusy || localServer.binary == nil || !localServer.isRunning
-                    ) { await localServer.restart() }
-                    glassButton(
-                        "Beenden",
-                        disabled: localServer.isBusy || localServer.binary == nil || !localServer.isRunning
-                    ) { await localServer.stop() }
+            statusRow(label: "Gestartet", active: localServer.isRunning)
+            if let pid = localServer.serviceStatus?.pid {
+                LabeledContent("PID", value: "\(pid)")
+            }
+            Divider()
+            Text("Diagnose").font(.headline)
+            if let report = localServer.doctorReport {
+                Text(report.hasProblems ? "Probleme gefunden" : "Alles OK")
+                    .foregroundStyle(report.hasProblems ? .orange : .green)
+                ForEach(report.checks, id: \.name) { check in
+                    HStack {
+                        Image(systemName: check.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .foregroundStyle(check.ok ? .green : .red)
+                        Text(check.detail)
+                    }
                 }
+            } else {
+                Text("Noch keine Diagnose gelaufen.").foregroundStyle(.secondary)
             }
         }
         .padding(12)
@@ -152,24 +158,4 @@ struct LocalServerView: View {
         }
     }
 
-    private var doctorCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Diagnose").font(.headline)
-            if let report = localServer.doctorReport {
-                Text(report.hasProblems ? "Probleme gefunden" : "Alles OK")
-                    .foregroundStyle(report.hasProblems ? .orange : .green)
-                ForEach(report.checks, id: \.name) { check in
-                    HStack {
-                        Image(systemName: check.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .foregroundStyle(check.ok ? .green : .red)
-                        Text(check.detail)
-                    }
-                }
-            } else {
-                Text("Noch keine Diagnose gelaufen.").foregroundStyle(.secondary)
-            }
-        }
-        .padding()
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
 }
