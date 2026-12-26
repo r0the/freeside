@@ -197,7 +197,7 @@ struct DashboardView: View {
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private func requestCount(_ range: RangeTotals?) -> String {
+    private func requestCount(_ range: StatsRange?) -> String {
         guard let count = range?.totals?.requests else { return "–" }
         return "\(count) Anfragen"
     }

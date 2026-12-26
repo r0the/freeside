@@ -17,8 +17,22 @@ public actor FreesideClient {
         try await request(profile, path: "/health", type: HealthResponse.self)
     }
 
-    public func status(for profile: ServerProfile) async throws -> ServerStatus {
-        try await request(profile, path: "/status?format=json", type: ServerStatus.self)
+    public func status(for profile: ServerProfile, range: String? = nil) async throws -> ServerStatus {
+        var path = "/status?format=json"
+        if let range, !range.isEmpty {
+            path += "&range=\(range.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? range)"
+        }
+        return try await request(profile, path: path, type: ServerStatus.self)
+    }
+
+    public func splashLog(
+        for profile: ServerProfile, after: Int64, limit: Int = 5000
+    ) async throws -> SplashLogPage {
+        try await request(
+            profile,
+            path: "/v1/proxy/log?after=\(after)&limit=\(limit)",
+            type: SplashLogPage.self
+        )
     }
 
     private func request<T: Decodable>(

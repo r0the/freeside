@@ -19,8 +19,10 @@ struct LocalServerView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
+                    ServerStatusView()
                     serviceCard
                 }
+                .frame(maxWidth: 900, alignment: .leading)
             }
             .padding()
         }
@@ -29,7 +31,10 @@ struct LocalServerView: View {
         .toolbar {
             ToolbarItem {
                 Button("Aktualisieren") {
-                    Task { await localServer.refresh() }
+                    Task {
+                        await localServer.refresh()
+                        await localServer.refreshLog()
+                    }
                 }
                 .buttonStyle(.glass)
                 .disabled(localServer.isBusy)
