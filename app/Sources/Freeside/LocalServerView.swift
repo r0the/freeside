@@ -67,14 +67,26 @@ struct LocalServerView: View {
             statusRow(label: "Installiert", active: localServer.isInstalled)
             Divider()
             if let binary = localServer.binary {
-                LabeledContent("Binary", value: binary.url.path)
-                LabeledContent("Version", value: localServer.binaryVersion ?? "–")
+                infoRow(label: "Binary", value: binary.url.path, monospaced: true)
+                HStack {
+                    Text("Version").foregroundStyle(.secondary)
+                    Spacer()
+                    if let version = localServer.binaryVersion {
+                        Text("v\(version)")
+                            .font(.callout.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .glassEffect(.regular, in: Capsule())
+                    } else {
+                        Text("–").foregroundStyle(.secondary)
+                    }
+                }
             } else {
                 Text("Kein freeside-Binary gefunden.")
                     .foregroundStyle(.orange)
             }
-            LabeledContent("Config", value: localServer.configURL.path)
-            LabeledContent("Config vorhanden", value: localServer.configExists ? "ja" : "nein")
+            infoRow(label: "Config", value: localServer.configURL.path, monospaced: true)
+            infoRow(label: "Config vorhanden", value: localServer.configExists ? "ja" : "nein")
         }
         .padding(12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -125,6 +137,17 @@ struct LocalServerView: View {
         }
         .padding(12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func infoRow(label: String, value: String, monospaced: Bool = false) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(monospaced ? .callout.monospaced() : .callout)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
     }
 
     private func statusRow(label: String, active: Bool) -> some View {
