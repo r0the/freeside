@@ -57,33 +57,99 @@ struct LocalServerView: View {
     }
 
     private var serviceCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("LaunchAgent").font(.headline)
-            LabeledContent("Installiert", value: localServer.isInstalled ? "ja" : "nein")
-            LabeledContent("Gestartet", value: localServer.isRunning ? "ja" : "nein")
-            if let pid = localServer.serviceStatus?.pid {
-                LabeledContent("PID", value: "\(pid)")
+        VStack(spacing: 12) {
+            installationPanel
+            runtimePanel
+        }
+    }
+
+    private var installationPanel: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Installation").font(.headline)
+                statusRow(label: "Installiert", active: localServer.isInstalled)
             }
-            HStack {
-                Button("Installieren") { Task { await localServer.install() } }
-                    .buttonStyle(.glassProminent)
-                    .disabled(localServer.isBusy || localServer.binary == nil || localServer.isInstalled)
-                Button("Starten") { Task { await localServer.start() } }
-                    .buttonStyle(.glassProminent)
-                    .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isInstalled || localServer.isRunning)
-                Button("Neustarten") { Task { await localServer.restart() } }
-                    .buttonStyle(.glass)
-                    .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isRunning)
-                Button("Beenden") { Task { await localServer.stop() } }
-                    .buttonStyle(.glass)
-                    .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isRunning)
-                Button("Deinstallieren", role: .destructive) { Task { await localServer.uninstall() } }
-                    .buttonStyle(.glass)
-                    .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isInstalled)
+            Spacer()
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    glassButton(
+                        "Installieren",
+                        isPrimary: !localServer.isInstalled,
+                        disabled: localServer.isBusy || localServer.binary == nil || localServer.isInstalled
+                    ) { await localServer.install() }
+                    glassButton(
+                        "Deinstallieren",
+                        role: .destructive,
+                        disabled: localServer.isBusy || localServer.binary == nil || !localServer.isInstalled
+                    ) { await localServer.uninstall() }
+                }
             }
         }
-        .padding()
+        .padding(12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var runtimePanel: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Betrieb").font(.headline)
+                statusRow(label: "Gestartet", active: localServer.isRunning)
+                if let pid = localServer.serviceStatus?.pid {
+                    Text("PID \(pid)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    glassButton(
+                        "Starten",
+                        isPrimary: localServer.isInstalled && !localServer.isRunning,
+                        disabled: localServer.isBusy || localServer.binary == nil || !localServer.isInstalled || localServer.isRunning
+                    ) { await localServer.start() }
+                    glassButton(
+                        "Neustarten",
+                        disabled: localServer.isBusy || localServer.binary == nil || !localServer.isRunning
+                    ) { await localServer.restart() }
+                    glassButton(
+                        "Beenden",
+                        disabled: localServer.isBusy || localServer.binary == nil || !localServer.isRunning
+                    ) { await localServer.stop() }
+                }
+            }
+        }
+        .padding(12)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func statusRow(label: String, active: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(active ? .green : .gray)
+                .frame(width: 8, height: 8)
+            Text("\(label): \(active ? "ja" : "nein")")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func glassButton(
+        _ title: String,
+        role: ButtonRole? = nil,
+        isPrimary: Bool = false,
+        disabled: Bool,
+        action: @escaping () async -> Void
+    ) -> some View {
+        let button = Button(role: role) {
+            Task { await action() }
+        } label: {
+            Text(title)
+        }
+        .disabled(disabled)
+        if isPrimary {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.glass)
+        }
     }
 
     private var doctorCard: some View {
