@@ -543,6 +543,18 @@ fn resolve_command(command: &str) -> Option<PathBuf> {
             }
         }
     }
+    // LaunchAgents and GUI apps start with a minimal PATH that omits
+    // Homebrew and per-user bin directories.
+    for dir in [
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        config::expand_home("~/.local/bin"),
+    ] {
+        let candidate = dir.join(command);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
     None
 }
 
@@ -748,6 +760,13 @@ fn service(config_path: PathBuf, action: ServiceCommand) -> Result<()> {
             std::fs::create_dir_all(&log_dir)?;
             let stdout = log_dir.join("stdout.log");
             let stderr = log_dir.join("stderr.log");
+            // LaunchAgents inherit only a minimal PATH; include Homebrew
+            // and the user's bin directory so `splash` can be spawned.
+            let home = config::expand_home("~");
+            let path_env = format!(
+                "/opt/homebrew/bin:/usr/local/bin:{}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                home.display()
+            );
             let plist = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -764,6 +783,10 @@ fn service(config_path: PathBuf, action: ServiceCommand) -> Result<()> {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>{path}</string>
+  </dict>
   <key>StandardOutPath</key><string>{out}</string>
   <key>StandardErrorPath</key><string>{err}</string>
 </dict>
@@ -771,6 +794,7 @@ fn service(config_path: PathBuf, action: ServiceCommand) -> Result<()> {
 "#,
                 exe = xml_escape(&exe.to_string_lossy()),
                 cfg = xml_escape(&cfg_abs.to_string_lossy()),
+                path = xml_escape(&path_env),
                 out = xml_escape(&stdout.to_string_lossy()),
                 err = xml_escape(&stderr.to_string_lossy()),
             );
