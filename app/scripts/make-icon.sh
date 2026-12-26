@@ -1,6 +1,6 @@
 #!/bin/sh
 # Regenerate Resources/Freeside.icns from the single source of truth
-# ../../app-icon.svg (Liquid Glass F monogram on #cb3a3a).
+# ../../app-icon.svg (Liquid Glass F from three strokes on #cb3a3a).
 # The PNG iconset is built in a temporary directory and removed afterwards;
 # only the .icns is kept in the repo. Requires Xcode Command Line Tools
 # (iconutil) and Homebrew cairo (for cairosvg); the cairosvg venv is
