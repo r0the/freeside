@@ -66,7 +66,7 @@ struct LocalServerView: View {
             }
             HStack {
                 Button("Installieren") { Task { await localServer.install() } }
-                    .disabled(localServer.isBusy || localServer.binary == nil)
+                    .disabled(localServer.isBusy || localServer.binary == nil || localServer.isInstalled)
                 Button("Starten") { Task { await localServer.start() } }
                     .disabled(localServer.isBusy || localServer.binary == nil || localServer.isRunning)
                 Button("Neustarten") { Task { await localServer.restart() } }

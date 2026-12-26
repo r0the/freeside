@@ -6,16 +6,29 @@ import Testing
     let status = ServiceStatus.parse(
         "Configuration: /Users/x/.config/freeside/config.json\n" +
         "Plist:         /Users/x/Library/LaunchAgents/dev.freeside.plist\n" +
+        "Plist exists:  yes\n" +
         "Loaded:        yes (pid 4242)\nStatus:        running\n")
     #expect(status.loaded == true)
     #expect(status.pid == 4242)
     #expect(status.plistPath == "/Users/x/Library/LaunchAgents/dev.freeside.plist")
+    #expect(status.plistExists == true)
 }
 
 @Test func parsesServiceStatusNotLoaded() {
-    let status = ServiceStatus.parse("Loaded:        no\nStatus:        not running\n")
+    let status = ServiceStatus.parse(
+        "Plist:         /Users/x/Library/LaunchAgents/dev.freeside.plist\n" +
+        "Plist exists:  no\n" +
+        "Loaded:        no\nStatus:        not running\n")
     #expect(status.loaded == false)
     #expect(status.pid == nil)
+    #expect(status.plistExists == false)
+}
+
+@Test func parsesLegacyStatusWithoutExistsLine() {
+    let status = ServiceStatus.parse("Loaded:        yes (pid 99)\nStatus:        running\n")
+    #expect(status.plistExists == true)
+    let unloaded = ServiceStatus.parse("Loaded:        no\nStatus:        not running\n")
+    #expect(unloaded.plistExists == false)
 }
 
 @Test func resolvesFirstExecutableCandidate() throws {

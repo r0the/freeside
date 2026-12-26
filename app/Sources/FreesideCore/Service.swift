@@ -100,15 +100,21 @@ public struct ServiceStatus: Sendable, Equatable {
     public var loaded: Bool
     public var pid: Int?
     public var plistPath: String
+    public var plistExists: Bool
 
     public static func parse(_ stdout: String) -> ServiceStatus {
         var loaded = false
         var pid: Int? = nil
         var plistPath = ""
+        var plistExists = false
+        var sawExistsLine = false
         for line in stdout.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("Plist:") {
                 plistPath = trimmed.dropFirst("Plist:".count).trimmingCharacters(in: .whitespaces)
+            } else if trimmed.hasPrefix("Plist exists:") {
+                sawExistsLine = true
+                plistExists = trimmed.contains("yes")
             } else if trimmed.hasPrefix("Loaded:") {
                 loaded = trimmed.contains("yes")
                 if let range = trimmed.range(of: "(pid ", options: [.backwards]),
@@ -117,10 +123,10 @@ public struct ServiceStatus: Sendable, Equatable {
                 }
             }
         }
-        return ServiceStatus(loaded: loaded, pid: pid, plistPath: plistPath)
+        // Older output has no "Plist exists" line; a loaded agent implies one.
+        if !sawExistsLine && loaded { plistExists = true }
+        return ServiceStatus(loaded: loaded, pid: pid, plistPath: plistPath, plistExists: plistExists)
     }
-
-    public var plistExists: Bool { !plistPath.isEmpty }
 }
 
 public enum ConfigInstaller {

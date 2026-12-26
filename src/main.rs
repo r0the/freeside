@@ -683,6 +683,10 @@ fn service_status(config_path: &Path) -> Result<()> {
     let plist_path = launch_agent_plist_path();
     println!("Configuration: {}", config_path.display());
     println!("Plist:         {}", plist_path.display());
+    println!(
+        "Plist exists:  {}",
+        if plist_path.exists() { "yes" } else { "no" }
+    );
     match loaded_pid()? {
         Some(pid) => {
             println!("Loaded:        yes (pid {pid})");
@@ -708,7 +712,10 @@ fn service_uninstall() -> Result<()> {
             .with_context(|| format!("remove {}", plist_path.display()))?;
         println!("Removed LaunchAgent plist: {}", plist_path.display());
     } else {
-        println!("No LaunchAgent plist found at {}", plist_path.display());
+        println!(
+            "No LaunchAgent plist at {} – nothing to remove",
+            plist_path.display()
+        );
     }
     println!("Configuration and state files were kept.");
     Ok(())
