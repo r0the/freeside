@@ -92,22 +92,27 @@ struct DashboardView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                header
-                if let error = viewModel.errorMessage, viewModel.status == nil {
-                    Label(error, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                }
-                if let proxy = viewModel.status?.proxy {
-                    overview(proxy)
-                    models(proxy)
-                    stats(proxy)
-                } else {
-                    ContentUnavailableView(
-                        "Server nicht erreichbar",
-                        systemImage: "wifi.slash",
-                        description: Text(viewModel.errorMessage ?? "Warte auf die erste Abfrage …")
-                    )
+            GlassEffectContainer(spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    if let error = viewModel.errorMessage, viewModel.status == nil {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    if let proxy = viewModel.status?.proxy {
+                        overview(proxy)
+                        models(proxy)
+                        stats(proxy)
+                    } else {
+                        ContentUnavailableView(
+                            "Server nicht erreichbar",
+                            systemImage: "wifi.slash",
+                            description: Text(viewModel.errorMessage ?? "Warte auf die erste Abfrage …")
+                        )
+                    }
                 }
             }
             .padding()
@@ -128,6 +133,7 @@ struct DashboardView: View {
             Button("Aktualisieren") {
                 Task { await viewModel.refresh() }
             }
+            .buttonStyle(.glass)
             .disabled(viewModel.isRefreshing)
         }
     }
@@ -145,7 +151,7 @@ struct DashboardView: View {
             }
         }
         .padding()
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func models(_ proxy: ProxyStatus) -> some View {
@@ -173,7 +179,7 @@ struct DashboardView: View {
             }
         }
         .padding()
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func availabilityText(_ model: StatusModel) -> String {
@@ -188,7 +194,7 @@ struct DashboardView: View {
             LabeledContent("Gesamt", value: requestCount(proxy.stats?.overall))
         }
         .padding()
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func requestCount(_ range: RangeTotals?) -> String {

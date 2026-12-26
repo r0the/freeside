@@ -42,6 +42,6 @@ swift test
   (atomic writes). Default profile: `http://127.0.0.1:8000` (local).
 - Remote profiles are plain HTTP until M5 (HTTPS); they belong on the
   WireGuard network. Remote writes are not part of Phase 1.
-- Minimum deployment target: macOS 14.
+- Minimum deployment target: macOS 26 (Liquid Glass).
 - Signing, notarization and Sparkle auto-update are later phases and
   depend on a Developer ID certificate.

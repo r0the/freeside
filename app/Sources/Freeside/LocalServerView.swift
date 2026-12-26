@@ -6,21 +6,23 @@ struct LocalServerView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if let lastRefreshedAt = localServer.lastRefreshedAt {
-                    Text("Zuletzt aktualisiert: \(lastRefreshedAt.formatted(date: .omitted, time: .standard))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            GlassEffectContainer(spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let lastRefreshedAt = localServer.lastRefreshedAt {
+                        Text("Zuletzt aktualisiert: \(lastRefreshedAt.formatted(date: .omitted, time: .standard))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let message = localServer.message {
+                        Label(message, systemImage: "info.circle")
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    binaryCard
+                    serviceCard
+                    doctorCard
                 }
-                if let message = localServer.message {
-                    Label(message, systemImage: "info.circle")
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                }
-                binaryCard
-                serviceCard
-                doctorCard
             }
             .padding()
         }
@@ -31,6 +33,7 @@ struct LocalServerView: View {
                 Button("Aktualisieren") {
                     Task { await localServer.refresh() }
                 }
+                .buttonStyle(.glass)
                 .disabled(localServer.isBusy)
             }
         }
@@ -50,7 +53,7 @@ struct LocalServerView: View {
             LabeledContent("Config vorhanden", value: localServer.configExists ? "ja" : "nein")
         }
         .padding()
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var serviceCard: some View {
@@ -63,19 +66,24 @@ struct LocalServerView: View {
             }
             HStack {
                 Button("Installieren") { Task { await localServer.install() } }
+                    .buttonStyle(.glassProminent)
                     .disabled(localServer.isBusy || localServer.binary == nil || localServer.isInstalled)
                 Button("Starten") { Task { await localServer.start() } }
+                    .buttonStyle(.glassProminent)
                     .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isInstalled || localServer.isRunning)
                 Button("Neustarten") { Task { await localServer.restart() } }
+                    .buttonStyle(.glass)
                     .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isRunning)
                 Button("Beenden") { Task { await localServer.stop() } }
+                    .buttonStyle(.glass)
                     .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isRunning)
                 Button("Deinstallieren", role: .destructive) { Task { await localServer.uninstall() } }
+                    .buttonStyle(.glass)
                     .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isInstalled)
             }
         }
         .padding()
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var doctorCard: some View {
@@ -96,6 +104,6 @@ struct LocalServerView: View {
             }
         }
         .padding()
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }

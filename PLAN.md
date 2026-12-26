@@ -489,7 +489,7 @@ WireGuard allowlist, no authentication until M3).
 
 ### 11.3 macOS app (native SwiftUI)
 
-- `app/` in this repository, macOS 14+, SwiftUI + `URLSession` + Swift
+- `app/` in this repository, macOS 26+ (Liquid Glass), SwiftUI + `URLSession` + Swift
   Concurrency, no third-party runtime. The app is a thin HTTP client
   over the existing JSON APIs (`/health`, `/status?format=json`,
   `/v1/models`, `/v1/proxy/*`, later `/wireguard/status`); `status.html`
