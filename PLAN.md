@@ -1,6 +1,6 @@
 # Freeside – Project Plan
 
-Updated: 2026-12-25
+Updated: 2026-12-26
 
 Freeside is a robust model router for
 [Splash](https://github.com/incoai/splash). It runs exactly one Splash
@@ -444,3 +444,76 @@ and document the supported platform matrix.
 **Acceptance:** Platform-specific code lives in dedicated modules; non-Unix
 builds (or at least `cargo check` on a non-macOS target) compile with clean
 fallbacks; behaviour on macOS is unchanged and covered by existing tests.
+
+## 11. DynDNS, WireGuard-Status und macOS-App (planned, 2026-12-26)
+
+Freeside grows from a Splash router into a small self-hosting tool. New
+features live in Freeside as strictly decoupled modules (own config section,
+own state, own background task; never coupled to `RouterState`/`Manager`),
+disabled by default, and keep the existing trust zones (loopback +
+WireGuard allowlist, no authentication until M3).
+
+### 11.1 DynDNS client (generic)
+
+- `src/ddns.rs`: configurable update URL with `{ip}`, `{token}` and
+  `{domain}` placeholders (URL-encoded substitution, `https://` only).
+  Token from `ddns.token` in config or overridden by
+  `FREESIDE_DDNS_TOKEN` (same pattern as `splash.apiKey`); the token and
+  the fully substituted URL are never logged, only the HTTP status code.
+- Current IP from a configurable `ipCheckUrl` (plain text); the last
+  reported IP is persisted (atomic rename, like the state file) and an
+  update is sent only on change. IP-detection failure means no update.
+  Success is HTTP 2xx. Background task in `serve()`, interval from
+  config (default 300 s).
+- CLI: `freeside ddns check` (show current IP, no update),
+  `freeside ddns update [--force]`. Status in `GET /status` and in
+  `doctor`. Tests: pure placeholder/change-detection functions, HTTP
+  behind an injectable fetch function.
+
+### 11.2 WireGuard status (read-only first)
+
+- The existing `wireguard` config section stays the HTTP allowlist
+  listener. Management status uses a separate `wireguardAdmin` section
+  (`enabled`, `wgCommand`).
+- `src/wireguard_admin.rs`: parse `wg show all dump` via
+  `spawn_blocking` (backlog 10.3). `GET /wireguard/status` (JSON) plus a
+  status-page section and `freeside wireguard status`. Only public keys,
+  endpoints, allowed IPs, last handshake and transfer counters — no
+  private keys or config files over HTTP, no `sudo`, graceful
+  degradation when `wg` is unavailable. `doctor` probes the binary.
+- Write operations (peer creation, key generation, QR codes,
+  up/down) are gated: only after an auth decision (M3) or explicit risk
+  acceptance, CLI first (config files `0600`), GUI second. `wg-quick`
+  up/down typically needs root, which a LaunchAgent user cannot do
+  without passwordless `sudo`.
+
+### 11.3 macOS app (native SwiftUI)
+
+- `app/` in this repository, macOS 14+, SwiftUI + `URLSession` + Swift
+  Concurrency, no third-party runtime. The app is a thin HTTP client
+  over the existing JSON APIs (`/health`, `/status?format=json`,
+  `/v1/models`, `/v1/proxy/*`, later `/wireguard/status`); `status.html`
+  stays the browser fallback.
+- The server keeps running as an independent LaunchAgent, decoupled
+  from the app lifecycle. The app bundles the matching `freeside`
+  binary and can install it: copy to
+  `~/Library/Application Support/Freeside/`, generate the plist and
+  register via `SMAppService` (`launchctl` fallback), start it, check
+  versions via `/health`. Uninstall removes the agent, keeps
+  config/state unless explicitly confirmed.
+- Profiles: local (`127.0.0.1:8000`, auto-detected) with full control
+  (service management, config editor), remote (WireGuard IP or DynDNS
+  hostname) read-only except model control behind an explicit
+  confirmation dialog and an "unauthenticated" marker — a UI guard,
+  not a security boundary. Secrets go to the Keychain. Remote is plain
+  HTTP until M5, so remote profiles belong on WireGuard.
+- Distribution: DMG + Developer ID signing + notarization + Sparkle
+  auto-update, built in CI from one tag. App Store / sandbox is a
+  later, separate decision (conflicts with LaunchAgent installation).
+  Developer ID availability is still open; local unsigned builds work
+  until then. The `.icns` is generated once from `app-icon.svg`.
+- Phases: (0) server preparation — `service start/stop/restart/status/
+  uninstall`, `doctor --format json`; (1) app skeleton: profiles,
+  HTTP client, read-only dashboard, menu bar; (2) local install and
+  service control; (3) model control and local config editor;
+  (4) DynDNS/WireGuard sections; (5) signing, notarization, Sparkle.
