@@ -12,7 +12,6 @@ final class LocalServerViewModel: ObservableObject {
     @Published var message: String?
     @Published var isBusy = false
     @Published var lastRefreshedAt: Date?
-    @Published var setupSteps: [String] = []
 
     private var service: LocalService?
 
@@ -86,37 +85,6 @@ final class LocalServerViewModel: ObservableObject {
 
     func uninstall() async {
         await perform("Deinstallation") { try await self.service?.uninstall() ?? "Kein Binary gefunden." }
-    }
-
-    /// First-run setup: create config from the bundled template (if
-    /// missing), install the service and start it. Reports each step.
-    func runSetup() async {
-        setupSteps = []
-        isBusy = true
-        defer { isBusy = false }
-        guard let service, let template = templateURL() else {
-            setupSteps.append("✗ Kein freeside-Binary oder Config-Template gefunden.")
-            return
-        }
-        do {
-            let created = try ConfigInstaller.ensureConfig(template: template, destination: configURL)
-            setupSteps.append(created ? "✓ Config aus Vorlage angelegt." : "✓ Config bereits vorhanden.")
-            configExists = true
-            _ = try await service.install(force: true)
-            setupSteps.append("✓ Service installiert.")
-            _ = try await service.start()
-            setupSteps.append("✓ Service gestartet.")
-            if let report = try? await service.doctor() {
-                setupSteps.append(report.hasProblems
-                                  ? "⚠ doctor meldet Probleme (siehe unten)."
-                                  : "✓ doctor: OK.")
-                doctorReport = report
-            }
-            message = "Ersteinrichtung abgeschlossen."
-        } catch {
-            setupSteps.append("✗ \(error.localizedDescription)")
-        }
-        await refresh()
     }
 
     private func templateURL() -> URL? {

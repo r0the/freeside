@@ -20,9 +20,6 @@ struct LocalServerView: View {
                 }
                 binaryCard
                 serviceCard
-                if !localServer.isInstalled || !localServer.isRunning {
-                    setupCard
-                }
                 doctorCard
             }
             .padding()
@@ -75,21 +72,6 @@ struct LocalServerView: View {
                     .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isRunning)
                 Button("Deinstallieren", role: .destructive) { Task { await localServer.uninstall() } }
                     .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isInstalled)
-            }
-        }
-        .padding()
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var setupCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Ersteinrichtung").font(.headline)
-            Text("Legt die Config aus der Vorlage an, installiert den LaunchAgent und startet den Server.")
-                .foregroundStyle(.secondary)
-            Button("Ersteinrichtung ausführen") { Task { await localServer.runSetup() } }
-                .disabled(localServer.isBusy || localServer.binary == nil)
-            ForEach(localServer.setupSteps, id: \.self) { step in
-                Text(step).font(.callout)
             }
         }
         .padding()
