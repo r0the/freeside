@@ -313,6 +313,39 @@ struct DoctorReport {
     problems: Vec<String>,
 }
 
+/// Returns the version when `addr` answers `/health` as a Freeside
+/// instance, so `doctor` can tell its own running server apart from a
+/// foreign process holding the port.
+fn probe_freeside_health(addr: SocketAddr) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(1)))
+        .ok()?;
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split("\r\n\r\n").nth(1)?;
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    if json.get("proxy").and_then(|v| v.as_str()) == Some("freeside") {
+        Some(
+            json.get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
 fn doctor(config_path: PathBuf, format: DoctorFormat) -> Result<()> {
     let report = run_doctor_checks(config_path)?;
     match format {
@@ -389,14 +422,24 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
             true,
             format!("Port {}: free", cfg.listen.port),
         ),
-        Err(e) => record(
-            "local-port",
-            false,
-            format!(
-                "Local port {} is in use or cannot be bound: {e}",
-                cfg.listen.port
+        Err(e) => match probe_freeside_health(local_addr) {
+            Some(version) => record(
+                "local-port",
+                true,
+                format!(
+                    "Port {}: in use by running Freeside v{version}",
+                    cfg.listen.port
+                ),
             ),
-        ),
+            None => record(
+                "local-port",
+                false,
+                format!(
+                    "Local port {} is in use or cannot be bound: {e}",
+                    cfg.listen.port
+                ),
+            ),
+        },
     }
     if cfg.wireguard.enabled {
         let wg_addr: SocketAddr = format!("{}:{}", cfg.wireguard.bind, cfg.wireguard.port)
@@ -408,14 +451,33 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
                 true,
                 format!("WireGuard port {}: free", cfg.wireguard.port),
             ),
-            Err(e) => record(
-                "wireguard-port",
-                false,
-                format!(
-                    "WireGuard port {} is in use or cannot be bound: {e}",
-                    cfg.wireguard.port
-                ),
-            ),
+            Err(e) => {
+                // Only a loopback bind can be probed via /health: the
+                // allowlist rejects other sources on the WG listener.
+                let probe = if wg_addr.ip().is_loopback() {
+                    probe_freeside_health(wg_addr)
+                } else {
+                    None
+                };
+                match probe {
+                    Some(version) => record(
+                        "wireguard-port",
+                        true,
+                        format!(
+                            "WireGuard port {}: in use by running Freeside v{version}",
+                            cfg.wireguard.port
+                        ),
+                    ),
+                    None => record(
+                        "wireguard-port",
+                        false,
+                        format!(
+                            "WireGuard port {} is in use or cannot be bound: {e}",
+                            cfg.wireguard.port
+                        ),
+                    ),
+                }
+            }
         }
     }
 
