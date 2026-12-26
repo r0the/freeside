@@ -1,0 +1,49 @@
+import AppKit
+import FreesideCore
+import SwiftUI
+
+@main
+struct FreesideApp: App {
+    @StateObject private var viewModel = AppViewModel()
+
+    var body: some Scene {
+        WindowGroup("Freeside") {
+            ContentView()
+                .environmentObject(viewModel)
+        }
+        MenuBarExtra {
+            MenuBarContent()
+                .environmentObject(viewModel)
+        } label: {
+            Image(systemName: viewModel.connectionState == .online ? "circle.fill" : "circle")
+                .foregroundStyle(viewModel.connectionState == .online ? .green : .gray)
+        }
+    }
+}
+
+struct MenuBarContent: View {
+    @EnvironmentObject private var viewModel: AppViewModel
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if let model = viewModel.currentModelName {
+                Text("Aktives Modell: \(model)")
+            } else if viewModel.connectionState == .online {
+                Text("Verbunden")
+            } else {
+                Text("Getrennt")
+            }
+            if let profile = viewModel.selectedProfile {
+                Text(profile.name).foregroundStyle(.secondary)
+            }
+            Divider()
+            Button("Aktualisieren") {
+                Task { await viewModel.refresh() }
+            }
+            Button("Freeside öffnen") {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        .padding(8)
+    }
+}
