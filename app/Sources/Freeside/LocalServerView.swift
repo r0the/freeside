@@ -60,8 +60,11 @@ struct LocalServerView: View {
                     Label("Kein freeside-Binary gefunden.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                 }
-                infoRow("Config", localServer.configURL.path, monospaced: true)
-                infoRow("Config vorhanden", localServer.configExists ? "ja" : "nein")
+                infoRow(
+                    "Config",
+                    localServer.configExists ? localServer.configURL.path : "–",
+                    monospaced: true
+                )
             }
             Divider()
             GlassEffectContainer(spacing: 8) {
