@@ -56,8 +56,19 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     func install() async {
-        // Force so pressing Installieren always refreshes the installed
-        // binary and plist instead of failing on an existing plist.
+        // Seed the config from the bundled template first so the
+        // installed service can actually start on first run.
+        guard let template = templateURL() else {
+            message = "Kein Config-Template gefunden – Installation abgebrochen."
+            return
+        }
+        do {
+            _ = try ConfigInstaller.ensureConfig(template: template, destination: configURL)
+            configExists = true
+        } catch {
+            message = "Config konnte nicht angelegt werden: \(error.localizedDescription)"
+            return
+        }
         await perform("Installation") { try await self.service?.install(force: true) ?? "Kein Binary gefunden." }
     }
 

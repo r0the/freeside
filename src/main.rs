@@ -729,9 +729,11 @@ fn service(config_path: PathBuf, action: ServiceCommand) -> Result<()> {
         ServiceCommand::Status => service_status(&config_path),
         ServiceCommand::Uninstall => service_uninstall(),
         ServiceCommand::Install { force } => {
-            let cfg = Config::load(&config_path)?;
-            let cfg_abs =
-                std::fs::canonicalize(&cfg.config_path).unwrap_or_else(|_| cfg.config_path.clone());
+            // Installing must work before any config exists (first run);
+            // only the config path is needed, validation happens in
+            // `serve`/`doctor`.
+            let cfg_abs = std::fs::canonicalize(&config_path)
+                .unwrap_or_else(|_| config::expand_home(&config_path.to_string_lossy()));
             let exe = std::env::current_exe().context("determine own binary path")?;
             let plist_dir = config::expand_home("~/Library/LaunchAgents");
             let plist_path = launch_agent_plist_path();

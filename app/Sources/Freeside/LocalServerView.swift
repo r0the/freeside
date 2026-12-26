@@ -68,7 +68,7 @@ struct LocalServerView: View {
                 Button("Installieren") { Task { await localServer.install() } }
                     .disabled(localServer.isBusy || localServer.binary == nil || localServer.isInstalled)
                 Button("Starten") { Task { await localServer.start() } }
-                    .disabled(localServer.isBusy || localServer.binary == nil || localServer.isRunning)
+                    .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isInstalled || localServer.isRunning)
                 Button("Neustarten") { Task { await localServer.restart() } }
                     .disabled(localServer.isBusy || localServer.binary == nil || !localServer.isRunning)
                 Button("Beenden") { Task { await localServer.stop() } }
