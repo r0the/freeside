@@ -15,6 +15,9 @@ model control are later phases.
   `ContentView`/`DashboardView`, `MenuBarExtra`.
 - `scripts/make-bundle.sh` – assembles an unsigned `Freeside.app` from a
   release build.
+- `scripts/make-icon.sh` – regenerates `Resources/Freeside.icns` from the
+  single source of truth `../app-icon.svg` (Material Design Icons
+  «router», white on `#cb3a3a`); the PNG iconset is temporary only.
 
 ## Build & test
 

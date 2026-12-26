@@ -6,6 +6,8 @@
     <string>$(DEVELOPMENT_LANGUAGE)</string>
     <key>CFBundleExecutable</key>
     <string>Freeside</string>
+    <key>CFBundleIconFile</key>
+    <string>Freeside</string>
     <key>CFBundleIdentifier</key>
     <string>dev.freeside.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

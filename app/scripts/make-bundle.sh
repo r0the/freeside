@@ -18,6 +18,8 @@ cp ".build/release/Freeside" "$APP_DIR/Contents/MacOS/Freeside"
 # the config template it is seeded from.
 cp ../target/release/freeside "$APP_DIR/Contents/Resources/freeside"
 cp ../config.example.json "$APP_DIR/Contents/Resources/config.example.json"
+# App icon (regenerate with scripts/make-icon.sh from ../app-icon.svg).
+cp Resources/Freeside.icns "$APP_DIR/Contents/Resources/Freeside.icns"
 sed -e "s/\$(MARKETING_VERSION)/$VERSION/" \
     -e "s/\$(CURRENT_PROJECT_VERSION)/$VERSION/" \
     -e "s/\$(DEVELOPMENT_LANGUAGE)/en/" \
