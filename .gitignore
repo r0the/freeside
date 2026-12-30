@@ -1,0 +1,11 @@
+/target
+/.env
+/config.json
+/management-token
+/freeside.db
+/freeside.db-shm
+/freeside.db-wal
+/freeside.db-journal
+*.key
+*.pem
+*.crt

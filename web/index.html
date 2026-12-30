@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Freeside</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <h1>Freeside</h1>
+      <p id="status" role="status"></p>
+
+      <section id="login-section">
+        <h2>Sign in</h2>
+        <form id="login-form">
+          <label>Username <input id="login-username" autocomplete="username" required></label>
+          <label>Password <input id="login-password" type="password" autocomplete="current-password" required></label>
+          <button type="submit">Sign in</button>
+        </form>
+      </section>
+
+      <section id="app-section" hidden>
+        <div class="toolbar">
+          <strong id="current-user"></strong>
+          <button id="logout-button" type="button">Sign out</button>
+        </div>
+        <nav>
+          <button id="chat-tab" type="button">Chat</button>
+          <button id="admin-tab" type="button" hidden>Administration</button>
+        </nav>
+
+        <section id="chat-view">
+          <div id="messages" aria-live="polite"></div>
+          <form id="chat-form">
+            <label>Model (optional) <input id="chat-model"></label>
+            <label>Message <textarea id="chat-prompt" required></textarea></label>
+            <button type="submit">Send</button>
+          </form>
+        </section>
+
+        <section id="admin-view" hidden>
+          <h2>Users</h2>
+          <ul id="users-list"></ul>
+          <form id="user-form">
+            <h3>Create user</h3>
+            <input id="user-username" placeholder="Username" required>
+            <input id="user-password" type="password" placeholder="Password" required>
+            <fieldset>
+              <legend>Roles</legend>
+              <label><input type="checkbox" name="user-role" value="admin"> admin</label>
+              <label><input type="checkbox" name="user-role" value="api"> api</label>
+              <label><input type="checkbox" name="user-role" value="chat" checked> chat</label>
+            </fieldset>
+            <button type="submit">Create user</button>
+          </form>
+
+          <h2>API keys</h2>
+          <ul id="api-keys-list"></ul>
+          <form id="api-key-form">
+            <input id="api-key-name" placeholder="Name" required>
+            <fieldset>
+              <legend>Roles</legend>
+              <label><input type="checkbox" name="api-key-role" value="admin"> admin</label>
+              <label><input type="checkbox" name="api-key-role" value="api" checked> api</label>
+              <label><input type="checkbox" name="api-key-role" value="chat"> chat</label>
+            </fieldset>
+            <button type="submit">Create API key</button>
+          </form>
+          <p id="new-key" hidden></p>
+        </section>
+      </section>
+    </main>
+  </body>
+</html>

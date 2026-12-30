@@ -1,0 +1,70 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: Canvas;
+  color: CanvasText;
+}
+
+main {
+  max-width: 56rem;
+  margin: 0 auto;
+  padding: 2rem;
+}
+
+form {
+  display: grid;
+  gap: 0.75rem;
+  margin: 1rem 0;
+}
+
+label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+input,
+textarea,
+button {
+  font: inherit;
+  padding: 0.45rem;
+}
+
+textarea {
+  min-height: 5rem;
+}
+
+fieldset {
+  display: flex;
+  gap: 0.75rem;
+}
+
+.toolbar,
+nav {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  margin-bottom: 1rem;
+}
+
+.message {
+  border: 1px solid GrayText;
+  border-radius: 0.4rem;
+  margin: 0.5rem 0;
+  padding: 0.75rem;
+}
+
+.message p {
+  white-space: pre-wrap;
+}
+
+#new-key {
+  overflow-wrap: anywhere;
+}
