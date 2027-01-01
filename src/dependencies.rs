@@ -14,7 +14,7 @@ pub async fn report(pool: &SqlitePool, splash_command: &str) -> Value {
     let entries: Vec<Value> = models
         .into_iter()
         .map(|model| {
-            let available = model_available_in_cache(&model.id);
+            let available = model_available(&model.id);
             json!({
                 "id": model.id,
                 "name": model.name,
@@ -61,7 +61,7 @@ async fn splash_version(command: &str) -> Option<String> {
     .flatten()
 }
 
-fn model_available_in_cache(id: &str) -> bool {
+pub fn model_available(id: &str) -> bool {
     let Some(cache_dir) = cache_dir() else {
         return false;
     };
@@ -97,8 +97,8 @@ mod tests {
 
     #[test]
     fn rejects_incomplete_model_ids() {
-        assert!(!model_available_in_cache(""));
-        assert!(!model_available_in_cache("without-owner"));
-        assert!(!model_available_in_cache("owner/"));
+        assert!(!model_available(""));
+        assert!(!model_available("without-owner"));
+        assert!(!model_available("owner/"));
     }
 }

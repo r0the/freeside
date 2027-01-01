@@ -39,7 +39,7 @@ impl GenerationDefaults {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Lora {
     pub id: String,
@@ -500,8 +500,35 @@ pub async fn remove(
 }
 
 pub fn rewrite_model_body(body: &[u8], key: &str) -> Result<Vec<u8>> {
+    rewrite_model_body_with_defaults(body, key, None)
+}
+
+pub fn rewrite_model_body_with_defaults(
+    body: &[u8],
+    key: &str,
+    defaults: Option<&GenerationDefaults>,
+) -> Result<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_slice(body)?;
     value["model"] = serde_json::json!(key);
+    if let Some(defaults) = defaults
+        && let Some(object) = value.as_object_mut()
+    {
+        if let Some(temperature) = defaults.temperature
+            && !object.contains_key("temperature")
+        {
+            object.insert("temperature".into(), serde_json::json!(temperature));
+        }
+        if let Some(top_p) = defaults.top_p
+            && !object.contains_key("top_p")
+        {
+            object.insert("top_p".into(), serde_json::json!(top_p));
+        }
+        if let Some(top_k) = defaults.top_k
+            && !object.contains_key("top_k")
+        {
+            object.insert("top_k".into(), serde_json::json!(top_k));
+        }
+    }
     Ok(serde_json::to_vec(&value)?)
 }
 

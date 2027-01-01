@@ -24,6 +24,7 @@ enum ApiError {
     Forbidden,
     BadRequest(String),
     NotFound,
+    Conflict(String),
     BadGateway,
     Internal,
 }
@@ -35,6 +36,7 @@ impl ApiError {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             Self::BadGateway => StatusCode::BAD_GATEWAY,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -46,6 +48,7 @@ impl ApiError {
             Self::Forbidden => "forbidden",
             Self::BadRequest(_) => "bad_request",
             Self::NotFound => "not_found",
+            Self::Conflict(_) => "conflict",
             Self::BadGateway => "bad_gateway",
             Self::Internal => "internal_error",
         }
@@ -57,6 +60,7 @@ impl ApiError {
             Self::Forbidden => "Role permission denied".to_string(),
             Self::BadRequest(message) => message.clone(),
             Self::NotFound => "Resource not found".to_string(),
+            Self::Conflict(message) => message.clone(),
             Self::BadGateway => "Splash request failed".to_string(),
             Self::Internal => "Internal server error".to_string(),
         }
@@ -151,7 +155,8 @@ impl ModelView {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateModelRequest {
-    id: String,
+    id: Option<String>,
+    preset: Option<String>,
     name: Option<String>,
     aliases: Option<Vec<String>>,
     generation_defaults: Option<catalog::GenerationDefaults>,
@@ -190,6 +195,24 @@ struct RolesRequest {
 }
 
 #[derive(Deserialize)]
+struct WeightDeleteRequest {
+    confirm: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RenameModelRequest {
+    name: Option<String>,
+    aliases: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoveModelRequest {
+    new_default: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CreateApiKeyRequest {
     name: String,
     roles: Vec<String>,
@@ -213,8 +236,25 @@ pub fn router(pool: SqlitePool, splash: Arc<SplashManager>) -> Router {
         .route("/v1/proxy/stats", get(proxy_stats))
         .route("/v1/proxy/log", get(proxy_log))
         .route("/v1/proxy/deps", get(proxy_deps))
+        .route("/api/admin/catalog", get(admin_catalog))
         .route("/api/admin/models", get(list_models).post(create_model))
+        .route("/api/admin/models/presets", get(model_presets))
+        .route(
+            "/api/admin/models/{key}",
+            axum::routing::patch(rename_model).delete(remove_model),
+        )
         .route("/api/admin/models/{key}/default", put(set_default_model))
+        .route(
+            "/api/admin/models/{key}/download",
+            post(start_download).delete(cancel_download),
+        )
+        .route("/api/admin/models/{key}/switch", post(switch_model))
+        .route("/api/admin/models/{key}/lora", get(lora_availability))
+        .route("/api/admin/models/{key}/lora/download", post(download_lora))
+        .route(
+            "/api/admin/models/{key}/weights",
+            delete(delete_model_weights),
+        )
         .route("/v1/chat/completions", post(chat_completions))
         .route("/api/chat", post(gui_chat))
         .layer(Extension(splash))
@@ -572,10 +612,32 @@ async fn create_model(
     Json(request): Json<CreateModelRequest>,
 ) -> ApiResult<Json<ModelView>> {
     require_role(&pool, &headers, Role::Admin).await?;
-    validate_model_id(&request.id)?;
-    let name = request.name.unwrap_or_else(|| request.id.clone());
+    if request.preset.is_some() && request.id.is_some() {
+        return Err(ApiError::BadRequest(
+            "preset and id are mutually exclusive".to_string(),
+        ));
+    }
+    let preset = match request.preset.as_deref() {
+        Some(id) => Some(
+            crate::model_presets::preset_by_id(id)
+                .ok_or_else(|| ApiError::BadRequest("Unknown model preset".to_string()))?,
+        ),
+        None => None,
+    };
+    let id = request
+        .id
+        .or_else(|| preset.as_ref().map(|preset| preset.id.clone()))
+        .ok_or_else(|| ApiError::BadRequest("id is required".to_string()))?;
+    validate_model_id(&id)?;
+    let name = request
+        .name
+        .or_else(|| preset.as_ref().map(|preset| preset.name.clone()))
+        .unwrap_or_else(|| id.clone());
     validate_name(&name, "name")?;
-    let aliases = request.aliases.unwrap_or_default();
+    let aliases = request
+        .aliases
+        .or_else(|| preset.as_ref().map(|preset| preset.aliases.clone()))
+        .unwrap_or_default();
     for alias in &aliases {
         validate_name(alias, "alias")?;
     }
@@ -591,7 +653,7 @@ async fn create_model(
     let model = catalog::add(
         &pool,
         catalog::ModelInput {
-            id: request.id,
+            id,
             name,
             aliases,
             generation_defaults: request.generation_defaults,
@@ -614,6 +676,260 @@ async fn set_default_model(
         return Err(ApiError::NotFound);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_catalog(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let models = catalog::list(&pool).await?;
+    let removed = catalog::list_removed(&pool).await?;
+    let default_model = models
+        .iter()
+        .find(|model| model.is_default)
+        .map(|model| model.name.clone());
+    let models: Vec<ModelView> = models.into_iter().map(ModelView::from_info).collect();
+    Ok(Json(json!({
+        "object": "model.catalog",
+        "defaultModel": default_model,
+        "models": models,
+        "removed": removed,
+    })))
+}
+
+async fn model_presets(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    Ok(Json(json!({
+        "object": "model.presets",
+        "models": crate::model_presets::curated_models(),
+    })))
+}
+
+async fn rename_model(
+    State(pool): State<SqlitePool>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<RenameModelRequest>,
+) -> ApiResult<Json<ModelView>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let resolved = catalog::resolve_key(&pool, &key)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if request.name.is_none() && request.aliases.is_none() {
+        return Err(ApiError::BadRequest(
+            "name or aliases is required".to_string(),
+        ));
+    }
+    if let Some(name) = &request.name {
+        validate_name(name, "name")?;
+    }
+    if let Some(aliases) = &request.aliases {
+        for alias in aliases {
+            validate_name(alias, "alias")?;
+        }
+    }
+    let updated = catalog::rename(&pool, &resolved, request.name, request.aliases)
+        .await
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(ModelView::from_info(updated)))
+}
+
+async fn remove_model(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    request: Request,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let resolved = catalog::resolve_key(&pool, &key)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if manager.loaded_model_key().as_deref() == Some(resolved.as_str()) {
+        return Err(ApiError::Conflict(
+            "Model is currently loaded; switch to another model first".to_string(),
+        ));
+    }
+    if manager.has_active_requests_for(&resolved) {
+        return Err(ApiError::Conflict(
+            "Requests for this model are still running".to_string(),
+        ));
+    }
+    if manager.is_download_active(&resolved) {
+        return Err(ApiError::Conflict(
+            "A download for this model is still running".to_string(),
+        ));
+    }
+    let body = read_optional_json::<RemoveModelRequest>(request).await?;
+    let new_default = body.and_then(|body| body.new_default);
+    let removed = catalog::remove(&pool, &resolved, new_default.as_deref())
+        .await
+        .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(json!({
+        "object": "model.remove",
+        "key": removed.key,
+        "removed": removed,
+    })))
+}
+
+async fn start_download(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let model = require_model(&pool, &key).await?;
+    let value = manager
+        .start_download(model)
+        .await
+        .map_err(|error| ApiError::Conflict(format!("{error:#}")))?;
+    Ok(Json(value))
+}
+
+async fn cancel_download(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let model = require_model(&pool, &key).await?;
+    let value = manager
+        .cancel_download(&model)
+        .await
+        .map_err(|error| ApiError::Conflict(format!("{error:#}")))?;
+    Ok(Json(value))
+}
+
+async fn switch_model(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let model = require_model(&pool, &key).await?;
+    let value = manager
+        .switch_model(model)
+        .await
+        .map_err(|error| ApiError::Conflict(format!("{error:#}")))?;
+    Ok(Json(value))
+}
+
+async fn lora_availability(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let model = require_model(&pool, &key).await?;
+    let value = manager
+        .lora_availability(&model)
+        .await
+        .map_err(|error| ApiError::Conflict(format!("{error:#}")))?;
+    Ok(Json(value))
+}
+
+async fn download_lora(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let model = require_model(&pool, &key).await?;
+    let value = manager
+        .download_lora(&model)
+        .await
+        .map_err(|error| ApiError::Conflict(format!("{error:#}")))?;
+    Ok(Json(value))
+}
+
+async fn delete_model_weights(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<WeightDeleteRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let removed = catalog::list_removed(&pool)
+        .await?
+        .into_iter()
+        .find(|model| model.key == key)
+        .ok_or(ApiError::NotFound)?;
+    if request.confirm.trim() != removed.key {
+        return Err(ApiError::BadRequest(format!(
+            "To delete the weights, confirm with the model key \"{}\"",
+            removed.key
+        )));
+    }
+    let active = catalog::list(&pool).await?;
+    if active.iter().any(|model| model.id == removed.id) {
+        return Err(ApiError::Conflict(
+            "Weights are still used by an active catalog model".to_string(),
+        ));
+    }
+    if manager.loaded_model_key().as_deref() == Some(removed.key.as_str())
+        || manager.is_download_active(&removed.key)
+    {
+        return Err(ApiError::Conflict(
+            "Model is currently loaded or downloading".to_string(),
+        ));
+    }
+    let model_id = removed.id.clone();
+    let removal = tokio::task::spawn_blocking(move || crate::weights::remove_model(&model_id))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|error| ApiError::Conflict(format!("{error:#}")))?;
+    Ok(Json(json!({
+        "object": "model.weights.delete",
+        "key": removed.key,
+        "id": removed.id,
+        "name": removed.name,
+        "pinOwnersRemoved": removal.pin_owners_removed,
+        "pinsRemoved": removal.pins_removed,
+        "snapshotsRemoved": removal.snapshots_removed,
+        "blobsRemoved": removal.blobs_removed,
+        "bytesFreed": removal.bytes_freed,
+        "resolvedRemoved": removal.resolved_removed,
+    })))
+}
+
+async fn require_model(pool: &SqlitePool, key: &str) -> ApiResult<catalog::Model> {
+    let resolved = catalog::resolve_key(pool, key)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let info = catalog::get(pool, &resolved)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(catalog::Model {
+        key: info.key,
+        id: info.id,
+        name: info.name,
+    })
+}
+
+async fn read_optional_json<T: serde::de::DeserializeOwned>(
+    request: Request,
+) -> ApiResult<Option<T>> {
+    let bytes = to_bytes(request.into_body(), 1024 * 1024)
+        .await
+        .map_err(|_| ApiError::BadRequest("Invalid or oversized request body".to_string()))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| ApiError::BadRequest("Request body must be valid JSON".to_string()))
 }
 
 async fn chat_completions(
@@ -653,7 +969,11 @@ async fn chat(
     let model = catalog::resolve(&pool, requested)
         .await
         .map_err(|_| ApiError::BadRequest("Model not found".to_string()))?;
-    let body = catalog::rewrite_model_body(&body, &model.key)
+    let info = catalog::get(&pool, &model.key).await?;
+    let defaults = info
+        .as_ref()
+        .and_then(|info| info.generation_defaults.as_ref());
+    let body = catalog::rewrite_model_body_with_defaults(&body, &model.key, defaults)
         .map_err(|_| ApiError::BadRequest("Could not rewrite request body".to_string()))?;
     manager
         .forward_request(model, body, path, streaming)
@@ -711,4 +1031,33 @@ fn validate_password(value: &str) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn router_builds_with_all_routes() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::init(&pool).await.unwrap();
+        let stats = Arc::new(crate::stats::Stats::load(pool.clone()).await);
+        let manager = Arc::new(SplashManager::new(
+            pool.clone(),
+            crate::splash::SplashConfig {
+                command: "splash".into(),
+                port: 18001,
+                api_key: "test-key".into(),
+                start_timeout: std::time::Duration::from_secs(1),
+                shutdown_timeout: std::time::Duration::from_secs(1),
+            },
+            stats,
+        ));
+        let _router = router(pool, manager);
+    }
 }

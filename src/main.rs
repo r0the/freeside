@@ -3,9 +3,12 @@ mod auth;
 mod catalog;
 mod db;
 mod dependencies;
+mod lora;
+mod model_presets;
 mod splash;
 mod stats;
 mod tunnel;
+mod weights;
 
 use std::env;
 use std::{net::SocketAddr, sync::Arc};
