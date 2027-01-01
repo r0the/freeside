@@ -5,8 +5,8 @@ It provides HTTP, SQLite persistence, role-based access, an OpenAI-compatible
 chat endpoint, and administration APIs for users, API keys, and models.
 
 The web GUI includes live status with memory, active/queued queries, per-model
-and time-range statistics, Splash logs, dependency information, a read-only
-models overview for non-admin users, chat, user/API-key administration, and full
+and time-range statistics, Splash logs, a read-only models overview for
+non-admin users, chat, user/API-key administration, and full
 model catalog management (add from curated presets and edit via dialogs, including
 OpenAI model ID, name, generation defaults, LoRA settings, max completion
 tokens, and default selection; models can only be added from the curated preset catalog

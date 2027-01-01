@@ -442,7 +442,7 @@ async function refreshContext({ resetLog = false } = {}) {
   state.contextLoading = true;
   try {
     const requests = view === "status"
-      ? [loadStatus(), loadDependencies(), loadLog(resetLog)]
+      ? [loadStatus(), loadLog(resetLog)]
       : [loadStatistics(), loadStatus()];
     const results = await Promise.allSettled(requests);
     const failure = results.find((result) => result.status === "rejected");
@@ -721,23 +721,6 @@ function renderActiveQueries(proxy) {
   }
 }
 
-function renderDependencies(data) {
-  const container = byId("dependencies-list");
-  container.replaceChildren();
-  const source = data && typeof data === "object" ? data : { status: data };
-  const entries = Object.entries(source);
-  if (entries.length === 0) {
-    container.append(makeElement("div", "empty-state", "No dependencies reported."));
-    return;
-  }
-  for (const [name, value] of entries) {
-    const item = makeElement("div", "dependency-item");
-    item.append(makeElement("h3", "", name));
-    appendValue(item, value);
-    container.append(item);
-  }
-}
-
 function logLineText(line) {
   if (typeof line === "string") return line;
   if (line && typeof line === "object" && typeof line.line === "string") {
@@ -814,8 +797,6 @@ function renderStatus(data) {
   renderActiveQueries(proxy);
   renderStatistics(data || {}, "status");
 
-  if (data?.dependencies) renderDependencies(data.dependencies);
-
   // The status response also carries a log snapshot for older proxies.
   if (!state.logInitialized && data?.splashLog) {
     const snapshot = Array.isArray(data.splashLog) ? data.splashLog : data.splashLog.lines;
@@ -831,11 +812,6 @@ function renderStatus(data) {
 async function loadStatus() {
   const data = await request(`/status?format=json&range=${encodeURIComponent(state.statusRange)}`);
   renderStatus(data || {});
-}
-
-async function loadDependencies() {
-  const data = await request("/v1/proxy/deps");
-  renderDependencies(data || {});
 }
 
 function renderByModelTable(byModel, bodyId = "stats-model-table", totals = null) {
@@ -1878,9 +1854,6 @@ byId("status-refresh").addEventListener("click", () => {
 });
 byId("statistics-refresh").addEventListener("click", () => {
   void refreshContext().catch((error) => setStatus(error.message));
-});
-byId("dependencies-refresh").addEventListener("click", () => {
-  void loadDependencies().then(() => setStatus("")).catch((error) => setStatus(error.message));
 });
 byId("log-refresh").addEventListener("click", () => {
   void loadLog(true).then(() => setStatus("")).catch((error) => setStatus(error.message));

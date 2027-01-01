@@ -948,7 +948,6 @@ impl SplashManager {
         };
         let stats_value = self.stats.snapshot(range);
         let models_info = catalog::list(&self.pool).await.unwrap_or_default();
-        let dependencies = crate::dependencies::report(&self.pool, &self.config.command).await;
         let log_metadata = lock(&self.logs).metadata();
         let now = Instant::now();
 
@@ -1122,7 +1121,6 @@ impl SplashManager {
             "upstream": upstream,
             "memory": memory,
             "splashLog": log_metadata,
-            "dependencies": dependencies,
         })
     }
 

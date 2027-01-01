@@ -107,7 +107,7 @@
                   <div>
                     <p class="eyebrow">Observability</p>
                     <h1 id="status-title">Status</h1>
-                    <p class="view-description">Live router, upstream, dependency, and request information.</p>
+                    <p class="view-description">Live router, memory, statistics, and request information.</p>
                   </div>
                   <div class="header-controls">
                     <label class="compact-label" for="status-range">Range
@@ -133,22 +133,13 @@
                   <div id="memory-chart"></div>
                 </section>
 
-                <div class="dashboard-grid">
-                  <section class="panel" aria-labelledby="dependencies-title">
-                    <div class="panel-heading">
-                      <h2 id="dependencies-title">Dependencies</h2>
-                      <button id="dependencies-refresh" class="button button-small button-ghost" type="button">Refresh</button>
-                    </div>
-                    <div id="dependencies-list" class="dependency-list"></div>
-                  </section>
-                  <section class="panel" aria-labelledby="requests-title">
-                    <div class="panel-heading">
-                      <h2 id="requests-title">Active queries</h2>
-                      <span id="request-count" class="panel-caption">Active &amp; queued</span>
-                    </div>
-                    <div id="request-lists" class="request-lists"></div>
-                  </section>
-                </div>
+                <section class="panel" aria-labelledby="requests-title">
+                  <div class="panel-heading">
+                    <h2 id="requests-title">Active queries</h2>
+                    <span id="request-count" class="panel-caption">Active &amp; queued</span>
+                  </div>
+                  <div id="request-lists" class="request-lists"></div>
+                </section>
 
                 <section class="panel" aria-labelledby="status-stats-title">
                   <div class="panel-heading">

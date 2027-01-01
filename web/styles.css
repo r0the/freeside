@@ -727,7 +727,6 @@ input[type="checkbox"] {
 }
 
 .value-list,
-.dependency-list,
 .request-lists,
 .list-container,
 .model-list,
@@ -769,7 +768,6 @@ input[type="checkbox"] {
   padding-left: 1.1rem;
 }
 
-.dependency-item,
 .request-item,
 .list-item,
 .model-card,
@@ -780,14 +778,12 @@ input[type="checkbox"] {
   background: var(--surface-muted);
 }
 
-.dependency-item h3,
 .request-item h3,
 .list-item h3,
 .model-card h3 {
   font-size: 0.9rem;
 }
 
-.dependency-item p,
 .request-item p,
 .list-item p,
 .model-card p {
