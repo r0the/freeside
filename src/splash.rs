@@ -936,6 +936,16 @@ impl SplashManager {
         } else {
             None
         };
+        // Host memory is collected outside the status lock. This mirrors the
+        // old Freeside sampler and enables the host-based memory breakdown.
+        let host = if upstream.is_some() {
+            tokio::task::spawn_blocking(sample_host_memory)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let stats_value = self.stats.snapshot(range);
         let models_info = catalog::list(&self.pool).await.unwrap_or_default();
         let dependencies = crate::dependencies::report(&self.pool, &self.config.command).await;
@@ -960,7 +970,7 @@ impl SplashManager {
             let mut status = lock(&self.status);
             if let Some(upstream_value) = &upstream {
                 status.upstream = Some(upstream_value.clone());
-                if let Some(sample) = memory_sample(upstream_value, &status) {
+                if let Some(sample) = memory_sample(upstream_value, &status, host.as_ref()) {
                     status.memory_samples.push_back(sample);
                     while status.memory_samples.len() > 600 {
                         status.memory_samples.pop_front();
@@ -1457,12 +1467,15 @@ fn family_supports_video(family: &str) -> bool {
     matches!(family, "Muse-Glimmer-1.5-30B")
 }
 
-fn memory_sample(upstream: &Value, status: &RuntimeStatus) -> Option<Value> {
+fn memory_sample(upstream: &Value, status: &RuntimeStatus, host: Option<&Value>) -> Option<Value> {
     let current = upstream
         .pointer("/memory_actual/current_bytes")
         .and_then(Value::as_f64);
     let peak = upstream
         .pointer("/memory_actual/peak_bytes")
+        .and_then(Value::as_f64);
+    let allocated = upstream
+        .pointer("/memory_actual/allocated_bytes")
         .and_then(Value::as_f64);
     let kv_active = upstream.pointer("/kv/active_bytes").and_then(Value::as_f64);
     let kv_allocated = upstream
@@ -1471,8 +1484,21 @@ fn memory_sample(upstream: &Value, status: &RuntimeStatus) -> Option<Value> {
     let physical = upstream
         .pointer("/memory_plan/device/physical_memory_bytes")
         .and_then(Value::as_f64);
+    let recommended = upstream
+        .pointer("/memory_plan/device/recommended_max_working_set_bytes")
+        .and_then(Value::as_f64);
+    let splash_footprint = upstream
+        .pointer("/memory_governor/host_telemetry/phys_footprint_bytes")
+        .and_then(Value::as_f64);
     // Splash may not expose memory fields; only publish real samples.
-    if current.is_none() && peak.is_none() && kv_active.is_none() {
+    if current.is_none()
+        && peak.is_none()
+        && allocated.is_none()
+        && kv_active.is_none()
+        && physical.is_none()
+        && recommended.is_none()
+        && splash_footprint.is_none()
+    {
         return None;
     }
     Some(json!({
@@ -1480,11 +1506,63 @@ fn memory_sample(upstream: &Value, status: &RuntimeStatus) -> Option<Value> {
         "model": status.current_model.as_ref().map(|model| model.name.clone()),
         "currentBytes": current,
         "peakBytes": peak,
+        "allocatedBytes": allocated,
         "kvActiveBytes": kv_active,
         "kvAllocatedBytes": kv_allocated,
         "physicalMemoryBytes": physical,
+        "recommendedMaxBytes": recommended,
         "memoryPressure": upstream.get("memory_pressure").and_then(Value::as_str),
+        "splashFootprintBytes": splash_footprint,
+        "host": host,
     }))
+}
+
+/// Parses the same `vm_stat` values as the old Freeside memory sampler.
+fn parse_host_memory(text: &str) -> Option<Value> {
+    let page_size: u64 = text
+        .lines()
+        .find_map(|line| line.split("page size of").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse().ok())?;
+    let pages = |label: &str| -> Option<u64> {
+        let prefix = format!("{label}:");
+        text.lines().find_map(|line| {
+            if line.starts_with(&prefix) {
+                line[prefix.len()..]
+                    .trim()
+                    .trim_end_matches('.')
+                    .parse::<u64>()
+                    .ok()
+                    .map(|pages| pages * page_size)
+            } else {
+                None
+            }
+        })
+    };
+    Some(json!({
+        "pageSizeBytes": page_size,
+        "wiredBytes": pages("Pages wired down"),
+        "activeBytes": pages("Pages active"),
+        "inactiveBytes": pages("Pages inactive"),
+        "speculativeBytes": pages("Pages speculative"),
+        "compressedBytes": pages("Pages occupied by compressor"),
+        "freeBytes": pages("Pages free"),
+        "purgeableBytes": pages("Pages purgeable"),
+        "anonymousBytes": pages("Anonymous pages"),
+        "fileBackedBytes": pages("File-backed pages"),
+        "compressedStoredBytes": pages("Pages stored in compressor"),
+    }))
+}
+
+fn sample_host_memory() -> Option<Value> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let output = std::process::Command::new("vm_stat").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_host_memory(&String::from_utf8_lossy(&output.stdout))
 }
 
 fn availability_json(status: &RuntimeStatus, model_key: &str, model_id: &str) -> Value {
@@ -1811,6 +1889,73 @@ impl Drop for LeaseStream {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn empty_runtime_status() -> RuntimeStatus {
+        RuntimeStatus {
+            phase: "ready".into(),
+            error: None,
+            started: Instant::now(),
+            proxy_started_at: now_iso(),
+            ready_at: None,
+            current_model: None,
+            last_model: None,
+            last_switch_ms: None,
+            pid: None,
+            active: BTreeMap::new(),
+            next_request_id: 0,
+            memory_samples: VecDeque::new(),
+            upstream: None,
+            downloads: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn parses_host_memory_like_old_sampler() {
+        let text = "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n\
+                    Pages wired down: 10.\n\
+                    Pages active: 20.\n\
+                    Pages inactive: 30.\n\
+                    Pages speculative: 40.\n\
+                    Pages occupied by compressor: 50.\n\
+                    Pages free: 60.\n\
+                    Pages purgeable: 70.\n\
+                    Anonymous pages: 80.\n\
+                    File-backed pages: 90.\n\
+                    Pages stored in compressor: 100.\n";
+        let host = parse_host_memory(text).unwrap();
+        assert_eq!(host["pageSizeBytes"], 4096);
+        assert_eq!(host["wiredBytes"], 40_960);
+        assert_eq!(host["speculativeBytes"], 163_840);
+        assert_eq!(host["freeBytes"], 245_760);
+        assert_eq!(host["fileBackedBytes"], 368_640);
+        assert_eq!(host["compressedStoredBytes"], 409_600);
+    }
+
+    #[test]
+    fn memory_sample_carries_old_host_fields() {
+        let status = empty_runtime_status();
+        let upstream = json!({
+            "memory_actual": {
+                "current_bytes": 8e9,
+                "peak_bytes": 9e9,
+                "allocated_bytes": 8.5e9
+            },
+            "kv": {"active_bytes": 6e9, "allocated_bytes": 6e9},
+            "memory_plan": {"device": {
+                "physical_memory_bytes": 64e9,
+                "recommended_max_working_set_bytes": 60e9
+            }},
+            "memory_governor": {"host_telemetry": {"phys_footprint_bytes": 8e9}},
+            "memory_pressure": "normal"
+        });
+        let host = json!({"freeBytes": 10e9, "fileBackedBytes": 8e9});
+        let sample = memory_sample(&upstream, &status, Some(&host)).unwrap();
+        assert_eq!(sample["allocatedBytes"], 8.5e9);
+        assert_eq!(sample["recommendedMaxBytes"], 60e9);
+        assert_eq!(sample["splashFootprintBytes"], 8e9);
+        assert_eq!(sample["host"]["freeBytes"], 10e9);
+        assert_eq!(sample["host"]["fileBackedBytes"], 8e9);
+    }
 
     #[test]
     fn maps_splash_model_metadata_to_openrouter_shape() {
