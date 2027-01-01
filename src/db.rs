@@ -47,8 +47,37 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
             alias TEXT NOT NULL UNIQUE,
             PRIMARY KEY (model_key, alias)
         )",
+        "CREATE TABLE IF NOT EXISTS removed_models (
+            key TEXT PRIMARY KEY,
+            id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            aliases TEXT NOT NULL DEFAULT '[]',
+            deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
     ] {
         sqlx::query(statement).execute(pool).await?;
+    }
+    migrate_models_table(pool).await?;
+    Ok(())
+}
+
+/// Adds the typed catalog columns to databases created by older releases.
+async fn migrate_models_table(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('models')")
+        .fetch_all(pool)
+        .await?;
+    for (column, definition) in [
+        ("generation_defaults", "TEXT"),
+        ("lora", "TEXT"),
+        ("created_at", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !columns.iter().any(|existing| existing == column) {
+            sqlx::query(&format!(
+                "ALTER TABLE models ADD COLUMN {column} {definition}"
+            ))
+            .execute(pool)
+            .await?;
+        }
     }
     Ok(())
 }
@@ -108,11 +137,45 @@ mod tests {
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table'
-               AND name IN ('users', 'user_roles', 'api_keys', 'api_key_roles', 'sessions', 'models', 'model_aliases')",
+               AND name IN ('users', 'user_roles', 'api_keys', 'api_key_roles', 'sessions', 'models', 'model_aliases', 'removed_models')",
         )
         .fetch_one(&pool)
         .await?;
-        assert_eq!(tables, 7);
+        assert_eq!(tables, 8);
+        let columns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('models')
+             WHERE name IN ('generation_defaults', 'lora', 'created_at')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(columns, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrates_existing_models_table() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::query(
+            "CREATE TABLE models (
+                key TEXT PRIMARY KEY,
+                id TEXT NOT NULL,
+                name TEXT NOT NULL UNIQUE,
+                is_default INTEGER NOT NULL DEFAULT 0
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        init(&pool).await?;
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('models') ORDER BY cid")
+                .fetch_all(&pool)
+                .await?;
+        for expected in ["generation_defaults", "lora", "created_at"] {
+            assert!(columns.iter().any(|column| column == expected));
+        }
         Ok(())
     }
 }

@@ -1,6 +1,7 @@
 use std::env;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 #[derive(Debug, Clone)]
@@ -9,13 +10,176 @@ pub struct Model {
     pub id: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerationDefaults {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u64>,
+}
+
+impl GenerationDefaults {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(value) = self.temperature
+            && (!value.is_finite() || !(0.0..=2.0).contains(&value))
+        {
+            bail!("generationDefaults.temperature must be between 0 and 2");
+        }
+        if let Some(value) = self.top_p
+            && (!value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
+            bail!("generationDefaults.topP must be between 0 and 1");
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.temperature.is_none() && self.top_p.is_none() && self.top_k.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Lora {
+    pub id: String,
+    pub revision: Option<String>,
+    pub path: Option<String>,
+}
+
+impl Lora {
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() || self.id.trim() != self.id {
+            bail!("lora.id must be a non-empty value without surrounding whitespace");
+        }
+        validate_lora_location(&self.id, "lora.id")?;
+        if let Some(revision) = &self.revision {
+            if revision.trim().is_empty() || revision.trim() != revision {
+                bail!("lora.revision must be non-empty without surrounding whitespace");
+            }
+            validate_lora_location(revision, "lora.revision")?;
+        }
+        if let Some(path) = &self.path {
+            if path.trim().is_empty() || path.trim() != path {
+                bail!("lora.path must be non-empty without surrounding whitespace");
+            }
+            validate_lora_location(path, "lora.path")?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_lora_location(value: &str, field: &str) -> Result<()> {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("://")
+        || ["http:", "https:", "file:", "ftp:", "mailto:", "data:"]
+            .iter()
+            .any(|scheme| lower.starts_with(scheme))
+    {
+        bail!("{field} must not be a URL");
+    }
+    if value.replace('\\', "/").split('/').any(|part| part == "..") {
+        bail!("{field} must not contain path traversal");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
+pub struct ModelInput {
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub generation_defaults: Option<GenerationDefaults>,
+    pub lora: Option<Lora>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     pub key: String,
     pub id: String,
     pub name: String,
     pub aliases: Vec<String>,
     pub is_default: bool,
+    pub generation_defaults: Option<GenerationDefaults>,
+    pub lora: Option<Lora>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedModel {
+    pub key: String,
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub deleted_at: String,
+}
+
+fn validate_input(input: &ModelInput) -> Result<()> {
+    if input.id.trim().is_empty() || input.id.trim() != input.id {
+        bail!("id must be a non-empty value without surrounding whitespace");
+    }
+    if input.name.trim().is_empty() || input.name.trim() != input.name {
+        bail!("name must be a non-empty value without surrounding whitespace");
+    }
+    for alias in &input.aliases {
+        if alias.trim().is_empty() || alias.trim() != alias {
+            bail!("aliases must be non-empty values without surrounding whitespace");
+        }
+    }
+    if let Some(defaults) = &input.generation_defaults {
+        defaults.validate()?;
+    }
+    if let Some(lora) = &input.lora {
+        lora.validate()?;
+    }
+    Ok(())
+}
+
+fn parse_generation_defaults(raw: Option<String>) -> Result<Option<GenerationDefaults>> {
+    raw.map(|value| serde_json::from_str(&value))
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn parse_lora(raw: Option<String>) -> Result<Option<Lora>> {
+    raw.map(|value| serde_json::from_str(&value))
+        .transpose()
+        .map_err(Into::into)
+}
+
+async fn aliases_for(pool: &SqlitePool, key: &str) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT alias FROM model_aliases WHERE model_key = ? ORDER BY alias")
+            .bind(key)
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+async fn info_from_row(
+    pool: &SqlitePool,
+    row: (
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
+) -> Result<ModelInfo> {
+    let (key, id, name, is_default, generation_defaults, lora, created_at) = row;
+    Ok(ModelInfo {
+        aliases: aliases_for(pool, &key).await?,
+        key,
+        id,
+        name,
+        is_default: is_default != 0,
+        generation_defaults: parse_generation_defaults(generation_defaults)?,
+        lora: parse_lora(lora)?,
+        created_at,
+    })
 }
 
 pub async fn ensure_default_from_env(pool: &SqlitePool) -> Result<()> {
@@ -39,90 +203,152 @@ pub async fn ensure_default_from_env(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model> {
-    let row = match requested {
-        Some(requested) if !requested.is_empty() => {
-            let direct = sqlx::query_as::<_, (String, String, String)>(
-                "SELECT key, id, name FROM models WHERE name = ? OR id = ? LIMIT 1",
-            )
+pub async fn resolve_key(pool: &SqlitePool, requested: &str) -> Result<Option<String>> {
+    let direct: Option<String> =
+        sqlx::query_scalar("SELECT key FROM models WHERE key = ? OR name = ? OR id = ? LIMIT 1")
+            .bind(requested)
             .bind(requested)
             .bind(requested)
             .fetch_optional(pool)
             .await?;
-            match direct {
-                Some(row) => Some(row),
-                None => {
-                    sqlx::query_as::<_, (String, String, String)>(
-                        "SELECT m.key, m.id, m.name
-                         FROM models m
-                         JOIN model_aliases a ON a.model_key = m.key
-                         WHERE a.alias = ?
-                         LIMIT 1",
-                    )
-                    .bind(requested)
-                    .fetch_optional(pool)
-                    .await?
-                }
-            }
-        }
+    if direct.is_some() {
+        return Ok(direct);
+    }
+    let alias: Option<String> = sqlx::query_scalar(
+        "SELECT m.key FROM models m
+         JOIN model_aliases a ON a.model_key = m.key
+         WHERE a.alias = ? LIMIT 1",
+    )
+    .bind(requested)
+    .fetch_optional(pool)
+    .await?;
+    Ok(alias)
+}
+
+pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model> {
+    let key = match requested {
+        Some(requested) if !requested.is_empty() => resolve_key(pool, requested).await?,
         _ => {
-            sqlx::query_as::<_, (String, String, String)>(
-                "SELECT key, id, name FROM models WHERE is_default = 1 LIMIT 1",
-            )
-            .fetch_optional(pool)
-            .await?
+            sqlx::query_scalar("SELECT key FROM models WHERE is_default = 1 LIMIT 1")
+                .fetch_optional(pool)
+                .await?
         }
     };
-    let Some((key, id, _name)) = row else {
+    let Some(key) = key else {
+        bail!("Model not found");
+    };
+    let id: Option<String> = sqlx::query_scalar("SELECT id FROM models WHERE key = ?")
+        .bind(&key)
+        .fetch_optional(pool)
+        .await?;
+    let Some(id) = id else {
         bail!("Model not found");
     };
     Ok(Model { key, id })
 }
 
+pub async fn get(pool: &SqlitePool, key: &str) -> Result<Option<ModelInfo>> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT key, id, name, is_default, generation_defaults, lora, created_at
+         FROM models WHERE key = ?",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    match row {
+        Some(row) => Ok(Some(info_from_row(pool, row).await?)),
+        None => Ok(None),
+    }
+}
+
 pub async fn list(pool: &SqlitePool) -> Result<Vec<ModelInfo>> {
-    let rows = sqlx::query_as::<_, (String, String, String, i64)>(
-        "SELECT key, id, name, is_default FROM models ORDER BY name",
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT key, id, name, is_default, generation_defaults, lora, created_at
+         FROM models ORDER BY name",
     )
     .fetch_all(pool)
     .await?;
-    let mut models = Vec::new();
-    for (key, id, name, is_default) in rows {
-        let aliases: Vec<String> =
-            sqlx::query_scalar("SELECT alias FROM model_aliases WHERE model_key = ?")
-                .bind(&key)
-                .fetch_all(pool)
-                .await?;
-        models.push(ModelInfo {
-            key,
-            id,
-            name,
-            aliases,
-            is_default: is_default != 0,
-        });
+    let mut models = Vec::with_capacity(rows.len());
+    for row in rows {
+        models.push(info_from_row(pool, row).await?);
     }
     Ok(models)
 }
 
-pub async fn add(
-    pool: &SqlitePool,
-    id: String,
-    name: String,
-    aliases: Vec<String>,
-) -> Result<ModelInfo> {
+pub async fn list_removed(pool: &SqlitePool) -> Result<Vec<RemovedModel>> {
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT key, id, name, aliases, deleted_at FROM removed_models ORDER BY deleted_at DESC, name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(key, id, name, aliases, deleted_at)| RemovedModel {
+            key,
+            id,
+            name,
+            aliases: serde_json::from_str(&aliases).unwrap_or_default(),
+            deleted_at,
+        })
+        .collect())
+}
+
+pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Result<ModelInfo> {
+    validate_input(&input)?;
     let key = format!("model-{}", crate::auth::random_token());
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM models")
         .fetch_one(pool)
         .await?;
-    let is_default = count == 0;
+    let is_default = make_default || count == 0;
+    let generation_defaults = input
+        .generation_defaults
+        .as_ref()
+        .filter(|defaults| !defaults.is_empty())
+        .map(serde_json::to_string)
+        .transpose()?;
+    let lora = input.lora.as_ref().map(serde_json::to_string).transpose()?;
+
     let mut transaction = pool.begin().await?;
-    sqlx::query("INSERT INTO models (key, id, name, is_default) VALUES (?, ?, ?, ?)")
-        .bind(&key)
-        .bind(&id)
-        .bind(&name)
-        .bind(if is_default { 1 } else { 0 })
-        .execute(&mut *transaction)
-        .await?;
-    for alias in &aliases {
+    if is_default && count > 0 {
+        sqlx::query("UPDATE models SET is_default = 0 WHERE is_default = 1")
+            .execute(&mut *transaction)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO models (key, id, name, is_default, generation_defaults, lora)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&key)
+    .bind(&input.id)
+    .bind(&input.name)
+    .bind(if is_default { 1 } else { 0 })
+    .bind(&generation_defaults)
+    .bind(&lora)
+    .execute(&mut *transaction)
+    .await?;
+    for alias in &input.aliases {
         sqlx::query("INSERT INTO model_aliases (model_key, alias) VALUES (?, ?)")
             .bind(&key)
             .bind(alias)
@@ -130,13 +356,9 @@ pub async fn add(
             .await?;
     }
     transaction.commit().await?;
-    Ok(ModelInfo {
-        key,
-        id,
-        name,
-        aliases,
-        is_default,
-    })
+    get(pool, &key)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Added model disappeared"))
 }
 
 pub async fn set_default(pool: &SqlitePool, key: &str) -> Result<bool> {
@@ -159,6 +381,123 @@ pub async fn set_default(pool: &SqlitePool, key: &str) -> Result<bool> {
     Ok(true)
 }
 
+pub async fn rename(
+    pool: &SqlitePool,
+    key: &str,
+    name: Option<String>,
+    aliases: Option<Vec<String>>,
+) -> Result<Option<ModelInfo>> {
+    if let Some(name) = &name
+        && (name.trim().is_empty() || name.trim() != name)
+    {
+        bail!("name must be a non-empty value without surrounding whitespace");
+    }
+    if let Some(aliases) = &aliases {
+        for alias in aliases {
+            if alias.trim().is_empty() || alias.trim() != alias {
+                bail!("aliases must be non-empty values without surrounding whitespace");
+            }
+        }
+    }
+    let Some(current) = get(pool, key).await? else {
+        return Ok(None);
+    };
+    let mut transaction = pool.begin().await?;
+    if let Some(name) = &name {
+        sqlx::query("UPDATE models SET name = ? WHERE key = ?")
+            .bind(name)
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if let Some(aliases) = &aliases {
+        sqlx::query("DELETE FROM model_aliases WHERE model_key = ?")
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+        for alias in aliases {
+            sqlx::query("INSERT INTO model_aliases (model_key, alias) VALUES (?, ?)")
+                .bind(key)
+                .bind(alias)
+                .execute(&mut *transaction)
+                .await?;
+        }
+    }
+    transaction.commit().await?;
+    let _ = current;
+    get(pool, key).await
+}
+
+pub async fn remove(
+    pool: &SqlitePool,
+    key: &str,
+    new_default: Option<&str>,
+) -> Result<Option<RemovedModel>> {
+    let Some(current) = get(pool, key).await? else {
+        return Ok(None);
+    };
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM models")
+        .fetch_one(pool)
+        .await?;
+    if count <= 1 {
+        bail!("The last model cannot be removed");
+    }
+    let replacement = if current.is_default {
+        let Some(requested) = new_default.filter(|value| !value.trim().is_empty()) else {
+            bail!("A new default model is required when removing the default model");
+        };
+        let Some(target) = resolve_key(pool, requested).await? else {
+            bail!("New default model not found");
+        };
+        if target == key {
+            bail!("The new default model must differ from the removed model");
+        }
+        Some(target)
+    } else {
+        None
+    };
+
+    let aliases = serde_json::to_string(&current.aliases)?;
+    let mut transaction = pool.begin().await?;
+    sqlx::query("INSERT INTO removed_models (key, id, name, aliases) VALUES (?, ?, ?, ?)")
+        .bind(&current.key)
+        .bind(&current.id)
+        .bind(&current.name)
+        .bind(&aliases)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("DELETE FROM model_aliases WHERE model_key = ?")
+        .bind(key)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("DELETE FROM models WHERE key = ?")
+        .bind(key)
+        .execute(&mut *transaction)
+        .await?;
+    if let Some(target) = &replacement {
+        sqlx::query("UPDATE models SET is_default = 0 WHERE is_default = 1")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE models SET is_default = 1 WHERE key = ?")
+            .bind(target)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let deleted_at: String =
+        sqlx::query_scalar("SELECT deleted_at FROM removed_models WHERE key = ?")
+            .bind(key)
+            .fetch_one(&mut *transaction)
+            .await?;
+    transaction.commit().await?;
+    Ok(Some(RemovedModel {
+        key: current.key,
+        id: current.id,
+        name: current.name,
+        aliases: current.aliases,
+        deleted_at,
+    }))
+}
+
 pub fn rewrite_model_body(body: &[u8], key: &str) -> Result<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_slice(body)?;
     value["model"] = serde_json::json!(key);
@@ -179,6 +518,16 @@ mod tests {
         Ok(pool)
     }
 
+    fn input(id: &str, name: &str, aliases: &[&str]) -> ModelInput {
+        ModelInput {
+            id: id.into(),
+            name: name.into(),
+            aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
+            generation_defaults: None,
+            lora: None,
+        }
+    }
+
     #[tokio::test]
     async fn resolves_default_and_rewrites_model() -> Result<()> {
         let pool = test_pool().await?;
@@ -191,6 +540,14 @@ mod tests {
 
         let model = resolve(&pool, Some("alias")).await?;
         assert_eq!(model.key, "model-1");
+        assert_eq!(
+            resolve_key(&pool, "Model").await?.as_deref(),
+            Some("model-1")
+        );
+        assert_eq!(
+            resolve_key(&pool, "org/model").await?.as_deref(),
+            Some("model-1")
+        );
         let rewritten = rewrite_model_body(br#"{"model":"alias","messages":[]}"#, &model.key)?;
         let value: serde_json::Value = serde_json::from_slice(&rewritten)?;
         assert_eq!(value["model"], "model-1");
@@ -200,8 +557,8 @@ mod tests {
     #[tokio::test]
     async fn adds_lists_and_selects_default_models() -> Result<()> {
         let pool = test_pool().await?;
-        let first = add(&pool, "org/one".into(), "One".into(), vec!["one".into()]).await?;
-        let second = add(&pool, "org/two".into(), "Two".into(), vec![]).await?;
+        let first = add(&pool, input("org/one", "One", &["one"]), false).await?;
+        let second = add(&pool, input("org/two", "Two", &[]), false).await?;
         assert!(first.is_default);
         assert!(!second.is_default);
         assert!(set_default(&pool, &second.key).await?);
@@ -213,6 +570,69 @@ mod tests {
                 .iter()
                 .any(|model| model.key == second.key && model.is_default)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stores_typed_fields_and_renames_with_stable_key() -> Result<()> {
+        let pool = test_pool().await?;
+        let mut new_model = input("org/typed", "Typed", &["typed"]);
+        new_model.generation_defaults = Some(GenerationDefaults {
+            temperature: Some(0.7),
+            top_p: Some(0.9),
+            top_k: Some(40),
+        });
+        new_model.lora = Some(Lora {
+            id: "owner/adapter".into(),
+            revision: Some("main".into()),
+            path: Some("~/loras/adapter".into()),
+        });
+        let created = add(&pool, new_model, true).await?;
+        assert_eq!(
+            created.generation_defaults.as_ref().unwrap().top_k,
+            Some(40)
+        );
+        assert_eq!(
+            created.lora.as_ref().unwrap().revision.as_deref(),
+            Some("main")
+        );
+
+        let renamed = rename(
+            &pool,
+            &created.key,
+            Some("Renamed".into()),
+            Some(vec!["alias-a".into(), "alias-b".into()]),
+        )
+        .await?
+        .unwrap();
+        assert_eq!(renamed.key, created.key);
+        assert_eq!(renamed.name, "Renamed");
+        assert_eq!(renamed.aliases, vec!["alias-a", "alias-b"]);
+        assert_eq!(
+            resolve_key(&pool, "alias-a").await?.as_deref(),
+            Some(created.key.as_str())
+        );
+        assert!(resolve_key(&pool, "typed").await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removes_to_tombstone_and_reassigns_default() -> Result<()> {
+        let pool = test_pool().await?;
+        let first = add(&pool, input("org/one", "One", &["one"]), false).await?;
+        let second = add(&pool, input("org/two", "Two", &[]), false).await?;
+        let removed = remove(&pool, &first.key, Some(&second.key)).await?.unwrap();
+        assert_eq!(removed.key, first.key);
+        assert_eq!(removed.aliases, vec!["one"]);
+        assert!(!removed.deleted_at.is_empty());
+        let active = list(&pool).await?;
+        assert_eq!(active.len(), 1);
+        assert!(active[0].is_default);
+        let tombstones = list_removed(&pool).await?;
+        assert_eq!(tombstones.len(), 1);
+        assert_eq!(tombstones[0].key, first.key);
+        assert!(resolve_key(&pool, "one").await?.is_none());
+        assert!(remove(&pool, &second.key, None).await.is_err());
         Ok(())
     }
 }

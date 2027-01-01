@@ -121,12 +121,16 @@ struct CreatedApiKeyView {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ModelView {
     key: String,
     id: String,
     name: String,
     aliases: Vec<String>,
-    is_default: bool,
+    default: bool,
+    generation_defaults: Option<catalog::GenerationDefaults>,
+    lora: Option<catalog::Lora>,
+    created_at: Option<String>,
 }
 
 impl ModelView {
@@ -136,16 +140,23 @@ impl ModelView {
             id: info.id,
             name: info.name,
             aliases: info.aliases,
-            is_default: info.is_default,
+            default: info.is_default,
+            generation_defaults: info.generation_defaults,
+            lora: info.lora,
+            created_at: info.created_at,
         }
     }
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateModelRequest {
     id: String,
-    name: String,
+    name: Option<String>,
     aliases: Option<Vec<String>>,
+    generation_defaults: Option<catalog::GenerationDefaults>,
+    lora: Option<catalog::Lora>,
+    default: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -489,13 +500,35 @@ async fn create_model(
     Json(request): Json<CreateModelRequest>,
 ) -> ApiResult<Json<ModelView>> {
     require_role(&pool, &headers, Role::Admin).await?;
-    validate_name(&request.id, "id")?;
-    validate_name(&request.name, "name")?;
+    validate_model_id(&request.id)?;
+    let name = request.name.unwrap_or_else(|| request.id.clone());
+    validate_name(&name, "name")?;
     let aliases = request.aliases.unwrap_or_default();
     for alias in &aliases {
         validate_name(alias, "alias")?;
     }
-    let model = catalog::add(&pool, request.id, request.name, aliases).await?;
+    if let Some(defaults) = &request.generation_defaults {
+        defaults
+            .validate()
+            .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
+    }
+    if let Some(lora) = &request.lora {
+        lora.validate()
+            .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
+    }
+    let model = catalog::add(
+        &pool,
+        catalog::ModelInput {
+            id: request.id,
+            name,
+            aliases,
+            generation_defaults: request.generation_defaults,
+            lora: request.lora,
+        },
+        request.default.unwrap_or(false),
+    )
+    .await
+    .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
     Ok(Json(ModelView::from_info(model)))
 }
 
@@ -577,6 +610,19 @@ fn validate_name(value: &str, field: &str) -> Result<(), ApiError> {
         return Err(ApiError::BadRequest(format!(
             "{field} must contain 1 to 64 printable characters"
         )));
+    }
+    Ok(())
+}
+
+fn validate_model_id(value: &str) -> Result<(), ApiError> {
+    if value.is_empty()
+        || value.len() > 256
+        || value.trim() != value
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ApiError::BadRequest(
+            "id must contain 1 to 256 printable non-whitespace characters".to_string(),
+        ));
     }
     Ok(())
 }
