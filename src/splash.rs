@@ -197,7 +197,7 @@ impl LogBuffer {
             .and_then(|value| value.get("seq"))
             .and_then(Value::as_u64)
             .unwrap_or(after);
-        let has_more = if next_after < self.seq { true } else { false };
+        let has_more = next_after < self.seq;
         json!({
             "instanceId": self.instance_id,
             "seq": self.seq,
