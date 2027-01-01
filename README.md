@@ -120,6 +120,22 @@ hashed with Argon2; API keys and session tokens are stored only as hashes.
 - `GET /health`
 - `GET /api/version` (public package version for the web client)
 
+## LaunchAgent deployment
+
+`scripts/deploy.sh` installs the binary and renders the LaunchAgent template
+`launchagents/dev.freeside.plist`. The template contains placeholders rather than
+machine-specific paths or credentials. The default installation target is
+`~/Library/LaunchAgents/dev.freeside.plist`; `FREESIDE_LAUNCH_AGENT_PATH` can
+override it. `FREESIDE_LAUNCH_AGENT_TEMPLATE` and `FREESIDE_LOG_DIR` are also
+available for custom deployments.
+
+The database, Splash command/port, listener and optional tunnel settings are
+rendered from `FREESIDE_DATABASE_URL`, `FREESIDE_SPLASH_COMMAND`,
+`FREESIDE_SPLASH_PORT`, `FREESIDE_LISTEN`, `FREESIDE_TUNNEL_LISTEN` and
+`FREESIDE_TUNNEL_ALLOWED_CIDRS`. Tunnel settings are omitted unless both tunnel
+values are provided. The release script reloads the agent with `bootout` and
+`bootstrap` before restarting it, so a changed plist is actually loaded.
+
 ## Development
 
 ```sh
