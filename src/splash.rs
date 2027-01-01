@@ -22,7 +22,7 @@ use sqlx::SqlitePool;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{Mutex, OwnedMutexGuard, oneshot},
+    sync::{Mutex, OwnedRwLockReadGuard, RwLock, oneshot},
     time::{Instant as TokioInstant, sleep, timeout},
 };
 
@@ -69,6 +69,11 @@ pub struct SplashManager {
     client: reqwest::Client,
     pool: SqlitePool,
     inner: Arc<Mutex<Inner>>,
+    /// Serializes model lifecycle operations (start, switch, stop).
+    operation_lock: Arc<Mutex<()>>,
+    /// Requests hold read leases for their entire upstream response stream.
+    /// Model lifecycle operations hold a write lease instead.
+    request_gate: Arc<RwLock<()>>,
     status: Arc<StdMutex<RuntimeStatus>>,
     logs: Arc<StdMutex<LogBuffer>>,
     stats: Arc<Stats>,
@@ -217,6 +222,8 @@ impl SplashManager {
                 child: None,
                 current_model: None,
             })),
+            operation_lock: Arc::new(Mutex::new(())),
+            request_gate: Arc::new(RwLock::new(())),
             status: Arc::new(StdMutex::new(RuntimeStatus {
                 phase: "stopped".to_string(),
                 error: None,
@@ -245,6 +252,8 @@ impl SplashManager {
                 status.phase = "stopping".to_string();
             }
         }
+        let _operation = self.operation_lock.clone().lock_owned().await;
+        let _request = self.request_gate.clone().write_owned().await;
         let mut inner = self.inner.lock().await;
         if let Err(error) = stop_child(&mut inner, &self.config).await {
             eprintln!("Failed to stop Splash: {error:#}");
@@ -535,6 +544,7 @@ impl SplashManager {
     }
 
     pub async fn switch_model(self: &Arc<Self>, model: Model) -> Result<Value> {
+        let _operation = self.operation_lock.clone().lock_owned().await;
         let already_current = {
             let inner = self.inner.lock().await;
             inner.current_model.as_deref() == Some(model.key.as_str())
@@ -543,9 +553,10 @@ impl SplashManager {
             bail!("Model is not available locally; download it first");
         }
         if !already_current {
-            let mut guard = self.inner.lock().await;
-            if guard.current_model.as_deref() != Some(model.key.as_str()) {
-                self.start_model(&mut guard, &model).await?;
+            let _request = self.request_gate.clone().write_owned().await;
+            let mut inner = self.inner.lock().await;
+            if inner.current_model.as_deref() != Some(model.key.as_str()) {
+                self.start_model(&mut inner, &model).await?;
             }
         }
         let phase = lock(&self.status).phase.clone();
@@ -603,6 +614,44 @@ impl SplashManager {
             .ok_or_else(|| anyhow::anyhow!("Model has no LoRA adapter"))
     }
 
+    async fn acquire_request_lease(
+        &self,
+        request_id: u64,
+        model: &Model,
+    ) -> Result<OwnedRwLockReadGuard<()>> {
+        // Keep the operation lock until the read lease is held. This prevents a
+        // model switch between checking the loaded model and forwarding.
+        let _operation = self.operation_lock.clone().lock_owned().await;
+        let read_guard = self.request_gate.clone().read_owned().await;
+        let current_model = {
+            let inner = self.inner.lock().await;
+            inner.current_model.clone()
+        };
+        if current_model.as_deref() == Some(model.key.as_str()) {
+            self.mark_acquired(request_id);
+            return Ok(read_guard);
+        }
+        drop(read_guard);
+
+        // A model change needs exclusive access. Other requests wait on the
+        // operation lock, so existing readers can drain without new readers
+        // arriving while the write lease is waiting.
+        let write_guard = self.request_gate.clone().write_owned().await;
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.current_model.as_deref() != Some(model.key.as_str()) {
+                self.start_model(&mut inner, model).await?;
+            }
+        }
+        drop(write_guard);
+
+        // The operation lock is still held, so no other lifecycle operation
+        // can change the model before this request gets its read lease.
+        let read_guard = self.request_gate.clone().read_owned().await;
+        self.mark_acquired(request_id);
+        Ok(read_guard)
+    }
+
     pub async fn forward_request(
         self: &Arc<Self>,
         model: Model,
@@ -611,11 +660,9 @@ impl SplashManager {
         streaming: bool,
     ) -> Result<Response> {
         let (request_id, request_started) = self.begin_request(&model, path, streaming);
-        let mut guard = self.inner.clone().lock_owned().await;
-        self.mark_acquired(request_id);
-
-        if guard.current_model.as_deref() != Some(model.key.as_str()) {
-            if let Err(error) = self.start_model(&mut guard, &model).await {
+        let lease = match self.acquire_request_lease(request_id, &model).await {
+            Ok(lease) => lease,
+            Err(error) => {
                 let duration_ms = self.request_duration_ms(request_id);
                 self.finish_request(
                     request_id,
@@ -627,10 +674,9 @@ impl SplashManager {
                     None,
                     None,
                 );
-                drop(guard);
                 return Err(error);
             }
-        }
+        };
 
         let response = self
             .client
@@ -646,6 +692,7 @@ impl SplashManager {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
+                drop(lease);
                 let duration_ms = self.request_duration_ms(request_id);
                 self.finish_request(
                     request_id,
@@ -657,11 +704,27 @@ impl SplashManager {
                     None,
                     None,
                 );
-                drop(guard);
                 return Err(error.into());
             }
         };
-        let status_code = StatusCode::from_u16(response.status().as_u16())?;
+        let status_code = match StatusCode::from_u16(response.status().as_u16()) {
+            Ok(status_code) => status_code,
+            Err(error) => {
+                drop(lease);
+                let duration_ms = self.request_duration_ms(request_id);
+                self.finish_request(
+                    request_id,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    Some("failed".to_string()),
+                    None,
+                    duration_ms,
+                    None,
+                    None,
+                    None,
+                );
+                return Err(error.into());
+            }
+        };
         let content_type = response.headers().get(CONTENT_TYPE).cloned();
         let response_streaming = streaming
             || content_type
@@ -683,7 +746,7 @@ impl SplashManager {
         };
         let leased = LeaseStream {
             stream,
-            _guard: guard,
+            _guard: lease,
             observer: Some(observer),
         };
         let mut result = Response::new(Body::from_stream(leased));
@@ -1842,7 +1905,7 @@ impl RequestObserver {
 
 struct LeaseStream {
     stream: UpstreamStream,
-    _guard: OwnedMutexGuard<Inner>,
+    _guard: OwnedRwLockReadGuard<()>,
     observer: Option<RequestObserver>,
 }
 
@@ -1886,7 +1949,24 @@ impl Drop for LeaseStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Json, Router, extract::State, routing::post};
     use serde_json::json;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct ParallelUpstreamState {
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    }
+
+    async fn parallel_completions(State(state): State<ParallelUpstreamState>) -> Json<Value> {
+        let current = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+        state.max_active.fetch_max(current, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        state.active.fetch_sub(1, Ordering::SeqCst);
+        Json(json!({"ok": true}))
+    }
 
     fn empty_runtime_status() -> RuntimeStatus {
         RuntimeStatus {
@@ -1905,6 +1985,85 @@ mod tests {
             upstream: None,
             downloads: BTreeMap::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn same_model_requests_reach_upstream_in_parallel() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let state = ParallelUpstreamState {
+            active: active.clone(),
+            max_active: max_active.clone(),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(parallel_completions))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::init(&pool).await.unwrap();
+        let stats = Arc::new(crate::stats::Stats::load(pool.clone()).await);
+        let manager = Arc::new(SplashManager::new(
+            pool,
+            SplashConfig {
+                command: "unused".into(),
+                port,
+                api_key: "test-key".into(),
+                start_timeout: std::time::Duration::from_secs(1),
+                shutdown_timeout: std::time::Duration::from_secs(1),
+            },
+            stats,
+        ));
+        let model = catalog::Model {
+            key: "model-1".into(),
+            hugging_face_id: "org/model".into(),
+            name: "Model".into(),
+        };
+        {
+            let mut inner = manager.inner.lock().await;
+            inner.current_model = Some(model.key.clone());
+        }
+        {
+            let mut status = lock(&manager.status);
+            status.phase = "ready".into();
+            status.current_model = Some(model.clone());
+        }
+
+        let body = br#"{"model":"model-1"}"#.to_vec();
+        let responses = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(
+                manager.forward_request(
+                    model.clone(),
+                    body.clone(),
+                    "/v1/chat/completions".into(),
+                    false,
+                ),
+                manager.forward_request(
+                    model.clone(),
+                    body.clone(),
+                    "/v1/chat/completions".into(),
+                    false,
+                ),
+            )
+        })
+        .await;
+        server.abort();
+        let (first, second) = responses.expect("parallel requests did not both reach upstream");
+        let first = first.unwrap();
+        let second = second.unwrap();
+        drop(first);
+        drop(second);
+        assert_eq!(max_active.load(Ordering::SeqCst), 2);
     }
 
     #[test]
