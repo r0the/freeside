@@ -1,7 +1,7 @@
 # Freeside
 
 Freeside is a Rust-based model router for Splash with a JavaScript web interface.
-It provides direct HTTPS, SQLite persistence, role-based access, an OpenAI-compatible
+It provides HTTP, SQLite persistence, role-based access, an OpenAI-compatible
 chat endpoint, and administration APIs for users, API keys, and models.
 
 ## Local setup
@@ -18,19 +18,23 @@ Then start the server:
 cargo run
 ```
 
-The default listener is `https://127.0.0.1:8443`. A self-signed localhost certificate
-is generated when `FREESIDE_TLS_CERT` and `FREESIDE_TLS_KEY` are not provided. Browser
-warnings for that certificate are expected for local development. Existing PEM
-certificates can be supplied through those two environment variables.
+The default listener is `http://127.0.0.1:8000`. HTTPS is currently disabled for local
+development and should be restored before exposing the administration interface outside
+a trusted local environment.
 
 Other configuration variables:
 
 - `FREESIDE_DATABASE_URL` (default `sqlite:freeside.db?mode=rwc`)
-- `FREESIDE_LISTEN` (default `127.0.0.1:8443`)
+- `FREESIDE_LISTEN` (default `127.0.0.1:8000`)
 - `FREESIDE_SPLASH_COMMAND` (default `splash`)
 - `FREESIDE_SPLASH_PORT` (default `8001`)
 - `FREESIDE_SPLASH_START_TIMEOUT_SECONDS`
 - `FREESIDE_SPLASH_SHUTDOWN_TIMEOUT_SECONDS`
+- `FREESIDE_TUNNEL_LISTEN` (optional, e.g. `0.0.0.0:8080`)
+- `FREESIDE_TUNNEL_ALLOWED_CIDRS` (required with the tunnel listener; comma-separated allowlist)
+
+The optional tunnel listener serves the same application to clients whose source address
+matches the configured CIDR allowlist. The local listener remains on loopback.
 
 Splash is started on loopback with an internal random API key. The key is passed to the
 child process and is not persisted in the repository or database.
@@ -41,7 +45,7 @@ child process and is not persisted in the repository or database.
 - `api`: OpenAI-compatible API access and chat.
 - `chat`: GUI chat only.
 
-Browser sessions use `HttpOnly`, `Secure`, and `SameSite=Lax` cookies. Passwords are
+Browser sessions use `HttpOnly` and `SameSite=Lax` cookies. Passwords are
 hashed with Argon2; API keys and session tokens are stored only as hashes.
 
 ## Main endpoints
