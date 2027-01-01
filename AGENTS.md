@@ -21,24 +21,25 @@ Ein Deployment wird nur durchgeführt, wenn der Nutzer dies ausdrücklich verlan
 
 1. Die neue Version anhand des Umfangs der Änderungen nach den oben genannten SemVer-Regeln festlegen und in `Cargo.toml` sowie `Cargo.lock` aktualisieren.
 2. Die Versionsänderung auf `main` committen.
-3. Die Prüfungen und den Release-Build ausführen:
+3. Den separaten Build ausführen:
 
    ```sh
-   cargo fmt --check
-   cargo test
-   cargo build --release --bins
+   scripts/build.sh
    ```
 
-   Das zu deployende Binary ist `target/release/freeside`.
+   Das Build-Skript führt `cargo fmt --check`, `cargo test` und
+   `cargo build --release --bins` aus. Das zu deployende Binary ist
+   `target/release/freeside`.
 4. Den Tag `vMAJOR.MINOR.PATCH` auf dem zugehörigen `main`-Commit erstellen.
 5. `main` und den neuen Tag pushen.
 6. Das Binary lokal mit dem Deployment-Skript deployen und den Server neu starten.
 
 Das Release-Skript ist `scripts/release.sh`. Es wird mit dem Versionsumfang
-(`patch`, `minor` oder `major`) aufgerufen. Standardmäßig wird
-`scripts/deploy.sh` verwendet; dieses benötigt ein absolutes Zielverzeichnis in
-`FREESIDE_DEPLOY_DIR`. Das Server-Neustartkommando wird über
-`FREESIDE_RESTART_COMMAND` oder `--restart-command` angegeben:
+(`patch`, `minor` oder `major`) aufgerufen. Standardmäßig verwendet
+`scripts/deploy.sh` das Verzeichnis `~/Library/Application Support/Freeside`;
+der Server-Neustart nutzt den LaunchAgent `dev.freeside`. Beide Defaults können
+über `FREESIDE_DEPLOY_DIR` beziehungsweise `FREESIDE_RESTART_COMMAND` oder die
+entsprechenden CLI-Optionen überschrieben werden:
 
 ```sh
 scripts/release.sh patch --dry-run
@@ -51,5 +52,6 @@ Alternativ können `FREESIDE_DEPLOY_SCRIPT`, `FREESIDE_DEPLOY_DIR`,
 `FREESIDE_RESTART_COMMAND` und `FREESIDE_REMOTE` gesetzt werden. Das
 Deployment-Skript wird mit dem Binary-Pfad und der Version aufgerufen; das
 Neustartkommando erhält `FREESIDE_VERSION`, `FREESIDE_TAG` und
-`FREESIDE_BINARY` in der Umgebung. Ohne Zielverzeichnis und Neustartkommando
-stoppt das Release-Skript vor Versionsänderung, Commit, Tag oder Push.
+`FREESIDE_BINARY` in der Umgebung. Ungültige Zielverzeichnisse oder fehlende
+Neustartkonfigurationen werden vor Versionsänderung, Commit, Tag oder Push
+abgefangen.

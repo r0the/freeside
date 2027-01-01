@@ -11,11 +11,10 @@
 #   --remote NAME              Git remote (default: origin or FREESIDE_REMOTE).
 #   --dry-run                  Show the calculated release without changing files.
 #
-# The default deployment script is scripts/deploy.sh. The same settings can be
-# supplied through FREESIDE_DEPLOY_SCRIPT, FREESIDE_RESTART_COMMAND and
-# FREESIDE_REMOTE. scripts/deploy.sh additionally requires FREESIDE_DEPLOY_DIR.
-# The restart command receives FREESIDE_VERSION, FREESIDE_TAG and FREESIDE_BINARY
-# in its environment.
+# Defaults target ~/Library/Application Support/Freeside and the dev.freeside
+# LaunchAgent. Override them with FREESIDE_DEPLOY_DIR, FREESIDE_RESTART_COMMAND,
+# FREESIDE_DEPLOY_SCRIPT and FREESIDE_REMOTE. The restart command receives
+# FREESIDE_VERSION, FREESIDE_TAG and FREESIDE_BINARY in its environment.
 
 set -euo pipefail
 
@@ -35,9 +34,9 @@ Options:
   --dry-run                  Calculate the version without changing anything
   -h, --help                 Show this help
 
-Deployment settings can also be set with FREESIDE_DEPLOY_SCRIPT,
+Defaults: FREESIDE_DEPLOY_DIR=~/Library/Application Support/Freeside and
+the dev.freeside LaunchAgent. Override with FREESIDE_DEPLOY_SCRIPT,
 FREESIDE_DEPLOY_DIR, FREESIDE_RESTART_COMMAND and FREESIDE_REMOTE.
-The default deploy script requires an absolute FREESIDE_DEPLOY_DIR.
 EOF
 }
 
@@ -48,7 +47,8 @@ die() {
 
 bump=""
 deploy_script="${FREESIDE_DEPLOY_SCRIPT:-${ROOT_DIR}/scripts/deploy.sh}"
-restart_command="${FREESIDE_RESTART_COMMAND:-}"
+deploy_dir="${FREESIDE_DEPLOY_DIR:-${HOME}/Library/Application Support/Freeside}"
+restart_command="${FREESIDE_RESTART_COMMAND:-launchctl kickstart -k \"gui/$(id -u)/dev.freeside\"}"
 remote="${FREESIDE_REMOTE:-origin}"
 dry_run=false
 
@@ -113,12 +113,14 @@ if [[ "$dry_run" == false ]]; then
         die "Der Arbeitsbaum ist nicht sauber; uncommittete Änderungen nicht überschreiben."
     git remote get-url "$remote" >/dev/null 2>&1 || \
         die "Git-Remote nicht gefunden: $remote"
+    [[ -x "${ROOT_DIR}/scripts/build.sh" ]] || \
+        die "Build-Skript ist nicht ausführbar: ${ROOT_DIR}/scripts/build.sh"
     [[ -n "$deploy_script" ]] || \
         die "Deployment fehlt: --deploy-script oder FREESIDE_DEPLOY_SCRIPT angeben."
     [[ -x "$deploy_script" ]] || \
         die "Deployment-Skript ist nicht ausführbar: $deploy_script"
-    [[ -n "${FREESIDE_DEPLOY_DIR:-}" ]] || \
-        die "Deployment-Ziel fehlt: FREESIDE_DEPLOY_DIR angeben."
+    [[ "$deploy_dir" == /* ]] || \
+        die "Deployment-Ziel muss ein absoluter Pfad sein: $deploy_dir"
     [[ -n "$restart_command" ]] || \
         die "Neustart fehlt: --restart-command oder FREESIDE_RESTART_COMMAND angeben."
 fi
@@ -237,9 +239,7 @@ fi
 version_info "$bump" false >/dev/null
 printf 'Version: %s -> %s\n' "$current_version" "$new_version"
 
-cargo fmt --check
-cargo test
-cargo build --release --bins
+"${ROOT_DIR}/scripts/build.sh"
 
 binary="${ROOT_DIR}/${BINARY_REL}"
 [[ -x "$binary" ]] || die "Release-Binary nicht gefunden: $binary"
@@ -256,7 +256,7 @@ git tag "$tag"
 git push "$remote" main
 git push "$remote" "$tag"
 
-"$deploy_script" "$binary" "$new_version"
+FREESIDE_DEPLOY_DIR="$deploy_dir" "$deploy_script" "$binary" "$new_version"
 FREESIDE_VERSION="$new_version" \
 FREESIDE_TAG="$tag" \
 FREESIDE_BINARY="$binary" \

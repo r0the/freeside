@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install a Freeside release binary into a configured local directory.
 # Called by release.sh as: deploy.sh BINARY VERSION
-# FREESIDE_DEPLOY_DIR must contain an absolute destination directory.
+# Defaults to ~/Library/Application Support/Freeside; FREESIDE_DEPLOY_DIR overrides it.
 
 set -euo pipefail
 
@@ -12,7 +12,7 @@ fi
 
 binary="$1"
 version="$2"
-deploy_dir="${FREESIDE_DEPLOY_DIR:-}"
+deploy_dir="${FREESIDE_DEPLOY_DIR:-${HOME}/Library/Application Support/Freeside}"
 
 if [[ -z "$deploy_dir" ]]; then
     printf 'Fehler: FREESIDE_DEPLOY_DIR muss das absolute Zielverzeichnis enthalten.\n' >&2
