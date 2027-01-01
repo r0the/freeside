@@ -35,17 +35,21 @@ Ein Deployment wird nur durchgeführt, wenn der Nutzer dies ausdrücklich verlan
 6. Das Binary lokal mit dem Deployment-Skript deployen und den Server neu starten.
 
 Das Release-Skript ist `scripts/release.sh`. Es wird mit dem Versionsumfang
-(`patch`, `minor` oder `major`) aufgerufen, beispielsweise:
+(`patch`, `minor` oder `major`) aufgerufen. Standardmäßig wird
+`scripts/deploy.sh` verwendet; dieses benötigt ein absolutes Zielverzeichnis in
+`FREESIDE_DEPLOY_DIR`. Das Server-Neustartkommando wird über
+`FREESIDE_RESTART_COMMAND` oder `--restart-command` angegeben:
 
 ```sh
 scripts/release.sh patch --dry-run
-scripts/release.sh patch --deploy-script /pfad/zum/deploy.sh --restart-command '/pfad/zum/neustart'
+FREESIDE_DEPLOY_DIR=/absoluter/zielpfad \
+FREESIDE_RESTART_COMMAND='/pfad/zum/neustart' \
+scripts/release.sh minor
 ```
 
-Alternativ können `FREESIDE_DEPLOY_SCRIPT`, `FREESIDE_RESTART_COMMAND` und
-`FREESIDE_REMOTE` gesetzt werden. Das Deployment-Skript wird mit dem Binary-Pfad
-und der Version aufgerufen; das Neustartkommando erhält `FREESIDE_VERSION`,
-`FREESIDE_TAG` und `FREESIDE_BINARY` in der Umgebung. Das Deployment-Skript und
-das Server-Neustartkommando sind nicht im Repository hinterlegt. Deren Pfad
-beziehungsweise Befehl sind vor der Ausführung zu ermitteln; es wird kein
-Skriptname geraten.
+Alternativ können `FREESIDE_DEPLOY_SCRIPT`, `FREESIDE_DEPLOY_DIR`,
+`FREESIDE_RESTART_COMMAND` und `FREESIDE_REMOTE` gesetzt werden. Das
+Deployment-Skript wird mit dem Binary-Pfad und der Version aufgerufen; das
+Neustartkommando erhält `FREESIDE_VERSION`, `FREESIDE_TAG` und
+`FREESIDE_BINARY` in der Umgebung. Ohne Zielverzeichnis und Neustartkommando
+stoppt das Release-Skript vor Versionsänderung, Commit, Tag oder Push.

@@ -11,9 +11,11 @@
 #   --remote NAME              Git remote (default: origin or FREESIDE_REMOTE).
 #   --dry-run                  Show the calculated release without changing files.
 #
-# The same settings can be supplied through FREESIDE_DEPLOY_SCRIPT,
-# FREESIDE_RESTART_COMMAND and FREESIDE_REMOTE. The restart command receives
-# FREESIDE_VERSION, FREESIDE_TAG and FREESIDE_BINARY in its environment.
+# The default deployment script is scripts/deploy.sh. The same settings can be
+# supplied through FREESIDE_DEPLOY_SCRIPT, FREESIDE_RESTART_COMMAND and
+# FREESIDE_REMOTE. scripts/deploy.sh additionally requires FREESIDE_DEPLOY_DIR.
+# The restart command receives FREESIDE_VERSION, FREESIDE_TAG and FREESIDE_BINARY
+# in its environment.
 
 set -euo pipefail
 
@@ -34,7 +36,8 @@ Options:
   -h, --help                 Show this help
 
 Deployment settings can also be set with FREESIDE_DEPLOY_SCRIPT,
-FREESIDE_RESTART_COMMAND and FREESIDE_REMOTE.
+FREESIDE_DEPLOY_DIR, FREESIDE_RESTART_COMMAND and FREESIDE_REMOTE.
+The default deploy script requires an absolute FREESIDE_DEPLOY_DIR.
 EOF
 }
 
@@ -44,7 +47,7 @@ die() {
 }
 
 bump=""
-deploy_script="${FREESIDE_DEPLOY_SCRIPT:-}"
+deploy_script="${FREESIDE_DEPLOY_SCRIPT:-${ROOT_DIR}/scripts/deploy.sh}"
 restart_command="${FREESIDE_RESTART_COMMAND:-}"
 remote="${FREESIDE_REMOTE:-origin}"
 dry_run=false
@@ -114,6 +117,8 @@ if [[ "$dry_run" == false ]]; then
         die "Deployment fehlt: --deploy-script oder FREESIDE_DEPLOY_SCRIPT angeben."
     [[ -x "$deploy_script" ]] || \
         die "Deployment-Skript ist nicht ausführbar: $deploy_script"
+    [[ -n "${FREESIDE_DEPLOY_DIR:-}" ]] || \
+        die "Deployment-Ziel fehlt: FREESIDE_DEPLOY_DIR angeben."
     [[ -n "$restart_command" ]] || \
         die "Neustart fehlt: --restart-command oder FREESIDE_RESTART_COMMAND angeben."
 fi
