@@ -119,6 +119,7 @@ pub struct ModelInput {
     pub generation_defaults: Option<GenerationDefaults>,
     pub lora: Option<Lora>,
     pub max_completion_tokens: Option<u64>,
+    pub active: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +130,7 @@ pub struct ModelInfo {
     pub hugging_face_id: String,
     pub name: String,
     pub is_default: bool,
+    pub active: bool,
     pub generation_defaults: Option<GenerationDefaults>,
     pub lora: Option<Lora>,
     pub capabilities: Option<ModelCapabilities>,
@@ -140,6 +142,7 @@ pub struct ModelInfo {
 pub struct ModelUpdate {
     pub id: Option<String>,
     pub name: Option<String>,
+    pub active: Option<bool>,
     pub generation_defaults: Option<Option<GenerationDefaults>>,
     pub lora: Option<Option<Lora>>,
     pub max_completion_tokens: Option<Option<u64>>,
@@ -149,6 +152,7 @@ impl ModelUpdate {
     pub fn is_empty(&self) -> bool {
         self.id.is_none()
             && self.name.is_none()
+            && self.active.is_none()
             && self.generation_defaults.is_none()
             && self.lora.is_none()
             && self.max_completion_tokens.is_none()
@@ -247,6 +251,7 @@ type ModelRow = (
     String,
     String,
     i64,
+    i64,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -261,6 +266,7 @@ fn info_from_row(row: ModelRow) -> Result<ModelInfo> {
         hugging_face_id,
         name,
         is_default,
+        active,
         generation_defaults,
         lora,
         created_at,
@@ -273,6 +279,7 @@ fn info_from_row(row: ModelRow) -> Result<ModelInfo> {
         hugging_face_id,
         name,
         is_default: is_default != 0,
+        active: active != 0,
         generation_defaults: parse_generation_defaults(generation_defaults)?,
         lora: parse_lora(lora)?,
         capabilities: parse_capabilities(capabilities)?,
@@ -308,24 +315,46 @@ pub async fn ensure_default_from_env(pool: &SqlitePool) -> Result<()> {
 }
 
 /// Resolves an OpenAI API `model` value. Precedence: `id`, then `name`.
+/// Inactive models are not valid request targets.
 pub async fn resolve_key(pool: &SqlitePool, requested: &str) -> Result<Option<String>> {
-    let by_id: Option<String> = sqlx::query_scalar("SELECT key FROM models WHERE id = ? LIMIT 1")
-        .bind(requested)
-        .fetch_optional(pool)
-        .await?;
+    resolve_key_with_status(pool, requested, true).await
+}
+
+async fn resolve_key_with_status(
+    pool: &SqlitePool,
+    requested: &str,
+    active_only: bool,
+) -> Result<Option<String>> {
+    let by_id: Option<String> = if active_only {
+        sqlx::query_scalar("SELECT key FROM models WHERE id = ? AND active = 1 LIMIT 1")
+            .bind(requested)
+            .fetch_optional(pool)
+            .await?
+    } else {
+        sqlx::query_scalar("SELECT key FROM models WHERE id = ? LIMIT 1")
+            .bind(requested)
+            .fetch_optional(pool)
+            .await?
+    };
     if by_id.is_some() {
         return Ok(by_id);
     }
-    let by_name: Option<String> =
+    let by_name: Option<String> = if active_only {
+        sqlx::query_scalar("SELECT key FROM models WHERE name = ? AND active = 1 LIMIT 1")
+            .bind(requested)
+            .fetch_optional(pool)
+            .await?
+    } else {
         sqlx::query_scalar("SELECT key FROM models WHERE name = ? LIMIT 1")
             .bind(requested)
             .fetch_optional(pool)
-            .await?;
+            .await?
+    };
     Ok(by_name)
 }
 
 /// Resolves an administration path segment: internal key first, then OpenAI
-/// `id` and display `name`.
+/// `id` and display `name`. Inactive models remain manageable here.
 pub async fn resolve_admin_key(pool: &SqlitePool, requested: &str) -> Result<Option<String>> {
     let by_key: Option<String> = sqlx::query_scalar("SELECT key FROM models WHERE key = ? LIMIT 1")
         .bind(requested)
@@ -334,14 +363,14 @@ pub async fn resolve_admin_key(pool: &SqlitePool, requested: &str) -> Result<Opt
     if by_key.is_some() {
         return Ok(by_key);
     }
-    resolve_key(pool, requested).await
+    resolve_key_with_status(pool, requested, false).await
 }
 
 pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model> {
     let key = match requested {
         Some(requested) if !requested.is_empty() => resolve_key(pool, requested).await?,
         _ => {
-            sqlx::query_scalar("SELECT key FROM models WHERE is_default = 1 LIMIT 1")
+            sqlx::query_scalar("SELECT key FROM models WHERE is_default = 1 AND active = 1 LIMIT 1")
                 .fetch_optional(pool)
                 .await?
         }
@@ -350,7 +379,7 @@ pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model
         bail!("Model not found");
     };
     let row: Option<(String, String)> =
-        sqlx::query_as("SELECT hugging_face_id, name FROM models WHERE key = ?")
+        sqlx::query_as("SELECT hugging_face_id, name FROM models WHERE key = ? AND active = 1")
             .bind(&key)
             .fetch_optional(pool)
             .await?;
@@ -366,7 +395,7 @@ pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model
 
 pub async fn get(pool: &SqlitePool, key: &str) -> Result<Option<ModelInfo>> {
     let row = sqlx::query_as::<_, ModelRow>(
-        "SELECT key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at,
+        "SELECT key, id, hugging_face_id, name, is_default, active, generation_defaults, lora, created_at,
                 capabilities, max_completion_tokens
          FROM models WHERE key = ?",
     )
@@ -381,7 +410,7 @@ pub async fn get(pool: &SqlitePool, key: &str) -> Result<Option<ModelInfo>> {
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<ModelInfo>> {
     let rows = sqlx::query_as::<_, ModelRow>(
-        "SELECT key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at,
+        "SELECT key, id, hugging_face_id, name, is_default, active, generation_defaults, lora, created_at,
                 capabilities, max_completion_tokens
          FROM models ORDER BY name",
     )
@@ -461,6 +490,7 @@ pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Re
         .fetch_one(pool)
         .await?;
     let is_default = make_default || count == 0;
+    let active = input.active.unwrap_or(true);
     let generation_defaults = input
         .generation_defaults
         .as_ref()
@@ -477,15 +507,16 @@ pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Re
     }
     sqlx::query(
         "INSERT INTO models
-         (key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at,
+         (key, id, hugging_face_id, name, is_default, active, generation_defaults, lora, created_at,
           max_completion_tokens)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&key)
     .bind(&id)
     .bind(&input.hugging_face_id)
     .bind(&input.name)
     .bind(if is_default { 1 } else { 0 })
+    .bind(if active { 1 } else { 0 })
     .bind(&generation_defaults)
     .bind(&lora)
     .bind(crate::stats::now_iso())
@@ -555,6 +586,13 @@ pub async fn update(
     if let Some(name) = &update.name {
         sqlx::query("UPDATE models SET name = ? WHERE key = ?")
             .bind(name)
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if let Some(active) = update.active {
+        sqlx::query("UPDATE models SET active = ? WHERE key = ?")
+            .bind(if active { 1 } else { 0 })
             .bind(key)
             .execute(&mut *transaction)
             .await?;
@@ -723,6 +761,7 @@ mod tests {
             generation_defaults: None,
             lora: None,
             max_completion_tokens: None,
+            active: None,
         }
     }
 
@@ -806,6 +845,61 @@ mod tests {
             resolve_key(&pool, "renamed-id").await?.as_deref(),
             Some(custom.key.as_str())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inactive_models_are_excluded_from_requests_but_remain_admin_manageable() -> Result<()>
+    {
+        let pool = test_pool().await?;
+        let first = add(&pool, input("org/one", "One"), true).await?;
+        let mut second_input = input("org/two", "Two");
+        second_input.active = Some(false);
+        let second = add(&pool, second_input, false).await?;
+        assert!(!second.active);
+        assert_eq!(list(&pool).await?.len(), 2);
+
+        assert!(resolve_key(&pool, "org/two").await?.is_none());
+        assert!(resolve_key(&pool, "Two").await?.is_none());
+        assert!(resolve(&pool, Some("Two")).await.is_err());
+        assert_eq!(
+            resolve_admin_key(&pool, "Two").await?.as_deref(),
+            Some(second.key.as_str())
+        );
+        assert_eq!(
+            resolve_admin_key(&pool, "org/two").await?.as_deref(),
+            Some(second.key.as_str())
+        );
+
+        let reactivated = update(
+            &pool,
+            &second.key,
+            ModelUpdate {
+                active: Some(true),
+                ..ModelUpdate::default()
+            },
+        )
+        .await?
+        .unwrap();
+        assert!(reactivated.active);
+        assert_eq!(
+            resolve_key(&pool, "Two").await?.as_deref(),
+            Some(second.key.as_str())
+        );
+
+        let deactivated = update(
+            &pool,
+            &first.key,
+            ModelUpdate {
+                active: Some(false),
+                ..ModelUpdate::default()
+            },
+        )
+        .await?
+        .unwrap();
+        assert!(!deactivated.active);
+        assert!(resolve(&pool, None).await.is_err());
+        assert_eq!(resolve(&pool, Some("Two")).await?.key, second.key);
         Ok(())
     }
 

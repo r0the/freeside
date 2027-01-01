@@ -429,6 +429,10 @@
           <label for="model-lora-path">LoRA path</label>
           <input id="model-lora-path" name="loraPath" placeholder="Optional">
         </div>
+        <label class="checkbox-label" for="model-active">
+          <input id="model-active" name="active" type="checkbox" checked>
+          Active (visible in /v1/models and accepted for chat)
+        </label>
         <label class="checkbox-label" for="model-default">
           <input id="model-default" name="default" type="checkbox">
           Make this the default model
@@ -469,6 +473,10 @@
           <label for="edit-model-lora-path">LoRA path</label>
           <input id="edit-model-lora-path" name="loraPath" placeholder="Optional">
         </div>
+        <label class="checkbox-label" for="edit-model-active">
+          <input id="edit-model-active" name="active" type="checkbox">
+          Active (visible in /v1/models and accepted for chat)
+        </label>
         <label class="checkbox-label" for="edit-model-default">
           <input id="edit-model-default" name="default" type="checkbox">
           Default model

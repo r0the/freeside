@@ -42,6 +42,7 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
             hugging_face_id TEXT NOT NULL,
             name TEXT NOT NULL UNIQUE,
             is_default INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
             generation_defaults TEXT,
             lora TEXT,
             capabilities TEXT,
@@ -83,6 +84,7 @@ async fn migrate_models_table(pool: &SqlitePool) -> Result<()> {
         pool,
         "models",
         &[
+            ("active", "INTEGER NOT NULL DEFAULT 1"),
             ("generation_defaults", "TEXT"),
             ("lora", "TEXT"),
             ("capabilities", "TEXT"),
@@ -244,12 +246,12 @@ mod tests {
         assert_eq!(aliases_table, 0);
         let columns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('models')
-             WHERE name IN ('generation_defaults', 'lora', 'created_at', 'hugging_face_id',
+             WHERE name IN ('active', 'generation_defaults', 'lora', 'created_at', 'hugging_face_id',
                             'capabilities', 'max_completion_tokens')",
         )
         .fetch_one(&pool)
         .await?;
-        assert_eq!(columns, 6);
+        assert_eq!(columns, 7);
         Ok(())
     }
 
@@ -306,6 +308,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await?;
         for expected in [
+            "active",
             "generation_defaults",
             "lora",
             "created_at",
@@ -320,6 +323,10 @@ mod tests {
                 .await?;
         assert_eq!(id, "org/model");
         assert_eq!(hugging_face_id, "org/model");
+        let active: i64 = sqlx::query_scalar("SELECT active FROM models WHERE key = 'model-1'")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(active, 1);
         let (id, hugging_face_id): (String, String) =
             sqlx::query_as("SELECT id, hugging_face_id FROM removed_models WHERE key = 'model-0'")
                 .fetch_one(&pool)

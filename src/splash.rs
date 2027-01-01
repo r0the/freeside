@@ -2199,6 +2199,7 @@ mod tests {
             generation_defaults: None,
             lora: None,
             max_completion_tokens: None,
+            active: None,
         }
     }
 
