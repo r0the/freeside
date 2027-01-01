@@ -897,6 +897,8 @@ function renderCatalog() {
     const meta = makeElement("div", "model-meta");
     if (model.generationDefaults) meta.append(makeElement("div", "", `Generation: ${formatValue(model.generationDefaults)}`));
     if (model.lora) meta.append(makeElement("div", "", `LoRA: ${formatValue(model.lora)}`));
+    if (model.capabilities) meta.append(makeElement("div", "", `Splash capabilities: ${formatValue(model.capabilities)}`));
+    if (model.maxCompletionTokens) meta.append(makeElement("div", "", `Max completion tokens: ${model.maxCompletionTokens}`));
     card.append(meta);
 
     const actions = makeElement("div", "model-actions");
@@ -1060,6 +1062,13 @@ function numberOrNull(value) {
   return number;
 }
 
+function tokenLimitOrNull(value) {
+  if (value.trim() === "") return null;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1) throw new Error("Max completion tokens must be a positive integer.");
+  return number;
+}
+
 function fillModelForm(preset) {
   if (!preset) {
     byId("model-hugging-face-id-display").textContent = "—";
@@ -1071,6 +1080,7 @@ function fillModelForm(preset) {
   byId("model-temperature").value = generation.temperature ?? "";
   byId("model-top-p").value = generation.topP ?? "";
   byId("model-top-k").value = generation.topK ?? "";
+  byId("model-max-completion-tokens").value = preset.maxCompletionTokens ?? "";
   const lora = preset.lora || {};
   byId("model-lora-id").value = lora.id || "";
   byId("model-lora-revision").value = lora.revision || "";
@@ -1089,6 +1099,7 @@ function fillEditModelForm(model) {
   byId("edit-model-temperature").value = generation.temperature ?? "";
   byId("edit-model-top-p").value = generation.topP ?? "";
   byId("edit-model-top-k").value = generation.topK ?? "";
+  byId("edit-model-max-completion-tokens").value = model.maxCompletionTokens ?? "";
   const lora = model.lora || {};
   byId("edit-model-lora-id").value = lora.id || "";
   byId("edit-model-lora-revision").value = lora.revision || "";
@@ -1112,6 +1123,7 @@ function modelParametersFrom(prefix) {
       topK: numberOrNull(value("top-k")),
     },
     lora: hasLora ? lora : null,
+    maxCompletionTokens: tokenLimitOrNull(value("max-completion-tokens")),
   };
 }
 
@@ -1406,6 +1418,7 @@ byId("model-form").addEventListener("submit", async (event) => {
         name: byId("model-name").value,
         generationDefaults: parameters.generationDefaults,
         lora: parameters.lora,
+        maxCompletionTokens: parameters.maxCompletionTokens,
         default: byId("model-default").checked,
       }),
     });
@@ -1430,6 +1443,7 @@ byId("model-edit-form").addEventListener("submit", async (event) => {
         name: byId("edit-model-name").value,
         generationDefaults: parameters.generationDefaults,
         lora: parameters.lora,
+        maxCompletionTokens: parameters.maxCompletionTokens,
         default: byId("edit-model-default").checked,
       }),
     });

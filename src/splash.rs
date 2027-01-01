@@ -1115,6 +1115,37 @@ impl SplashManager {
         serde_json::from_slice(&bytes).ok()
     }
 
+    /// Fetches the metadata Splash reports for the loaded model in `/v1/models`.
+    pub async fn fetch_upstream_model_capabilities(
+        &self,
+    ) -> Option<(String, catalog::ModelCapabilities)> {
+        let (ready, loaded_key) = {
+            let status = lock(&self.status);
+            (
+                status.phase == "ready",
+                status.current_model.as_ref().map(|model| model.key.clone()),
+            )
+        };
+        if !ready {
+            return None;
+        }
+        let url = format!("http://127.0.0.1:{}/v1/models", self.config.port);
+        let response = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(1500))
+            .bearer_auth(&self.config.api_key)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = response.bytes().await.ok()?;
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        map_splash_models(&value, loaded_key.as_deref())
+    }
+
     pub fn stats_snapshot(&self, range: &str) -> Value {
         self.stats.snapshot(range)
     }
@@ -1128,6 +1159,95 @@ fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Maps Splash's `/v1/models` response to the catalog model key and capabilities.
+pub fn map_splash_models(
+    value: &Value,
+    loaded_key: Option<&str>,
+) -> Option<(String, catalog::ModelCapabilities)> {
+    let data = value.get("data")?.as_array()?;
+    // Splash lists the loaded model under its upstream id first and the served
+    // name (`model.key`) as an additional entry; prefer the served-name entry.
+    let (entry, key) = if let Some(loaded_key) = loaded_key {
+        let entry = data
+            .iter()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(loaded_key))
+            .or_else(|| data.first())?;
+        (entry, loaded_key.to_string())
+    } else {
+        let entry = data.first()?;
+        (entry, entry.get("id").and_then(Value::as_str)?.to_string())
+    };
+    let capabilities = map_splash_capabilities(entry);
+    if capabilities.is_empty() {
+        return None;
+    }
+    Some((key, capabilities))
+}
+
+pub fn map_splash_capabilities(entry: &Value) -> catalog::ModelCapabilities {
+    let context_length = entry
+        .get("context_length")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0);
+    let input_modalities = entry
+        .get("input_modalities")
+        .and_then(Value::as_array)
+        .map(|values| {
+            let mut modalities: Vec<String> = Vec::new();
+            for value in values.iter().filter_map(Value::as_str) {
+                let mapped = match value {
+                    "pdf" => "file",
+                    other => other,
+                };
+                if matches!(mapped, "text" | "image" | "audio" | "file" | "video")
+                    && !modalities.iter().any(|item| item == mapped)
+                {
+                    modalities.push(mapped.to_string());
+                }
+            }
+            modalities
+        })
+        .filter(|modalities| !modalities.is_empty());
+    let reasoning = entry.get("reasoning").and_then(map_splash_reasoning);
+    catalog::ModelCapabilities {
+        context_length,
+        input_modalities,
+        reasoning,
+    }
+}
+
+fn map_splash_reasoning(reasoning: &Value) -> Option<catalog::ReasoningCapabilities> {
+    // Splash reports `thinks: null` for models whose chat format has no
+    // reasoning switch; those have no reasoning metadata.
+    let thinks = reasoning.get("thinks")?.as_bool()?;
+    let off = reasoning
+        .get("off")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut supported_efforts: Vec<String> = Vec::new();
+    if off {
+        supported_efforts.push("none".to_string());
+    }
+    if let Some(efforts) = reasoning.get("efforts").and_then(Value::as_array) {
+        for effort in efforts.iter().filter_map(Value::as_str) {
+            if !effort.is_empty() && !supported_efforts.iter().any(|item| item == effort) {
+                supported_efforts.push(effort.to_string());
+            }
+        }
+    }
+    let default_effort = reasoning
+        .get("default")
+        .and_then(Value::as_str)
+        .filter(|default| supported_efforts.iter().any(|effort| effort == default))
+        .map(str::to_string);
+    Some(catalog::ReasoningCapabilities {
+        default_enabled: thinks,
+        mandatory: !off,
+        supported_efforts,
+        default_effort,
+    })
 }
 
 fn memory_sample(upstream: &Value, status: &RuntimeStatus) -> Option<Value> {
@@ -1494,5 +1614,98 @@ impl Drop for LeaseStream {
         if let Some(mut observer) = self.observer.take() {
             observer.finish(true, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn maps_splash_model_metadata_to_openrouter_shape() {
+        let response = json!({
+            "object": "list",
+            "data": [{
+                "id": "model-1",
+                "object": "model",
+                "context_length": 131072,
+                "input_modalities": ["text", "image", "pdf", "video"],
+                "reasoning": {
+                    "thinks": true,
+                    "efforts": ["low", "medium", "high"],
+                    "default": "medium",
+                    "off": true
+                }
+            }]
+        });
+        let (key, capabilities) = map_splash_models(&response, Some("model-1")).unwrap();
+        assert_eq!(key, "model-1");
+        assert_eq!(capabilities.context_length, Some(131072));
+        assert_eq!(
+            capabilities.input_modalities,
+            Some(vec![
+                "text".to_string(),
+                "image".into(),
+                "file".into(),
+                "video".into()
+            ])
+        );
+        let reasoning = capabilities.reasoning.unwrap();
+        assert!(reasoning.default_enabled);
+        assert!(!reasoning.mandatory);
+        assert_eq!(
+            reasoning.supported_efforts,
+            vec!["none", "low", "medium", "high"]
+        );
+        assert_eq!(reasoning.default_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn maps_no_reasoning_and_mandatory_reasoning() {
+        let none = json!({
+            "context_length": 32768,
+            "input_modalities": ["text"],
+            "reasoning": {"thinks": null, "efforts": [], "default": null, "off": false}
+        });
+        let capabilities = map_splash_capabilities(&none);
+        assert!(capabilities.reasoning.is_none());
+        assert_eq!(capabilities.input_modalities, Some(vec!["text".into()]));
+
+        let mandatory = json!({
+            "context_length": 8192,
+            "input_modalities": ["text"],
+            "reasoning": {
+                "thinks": true,
+                "efforts": ["high"],
+                "default": "high",
+                "off": false
+            }
+        });
+        let reasoning = map_splash_capabilities(&mandatory).reasoning.unwrap();
+        assert!(reasoning.mandatory);
+        assert!(reasoning.default_enabled);
+        assert_eq!(reasoning.supported_efforts, vec!["high"]);
+        assert_eq!(reasoning.default_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn prefers_loaded_model_entry() {
+        let response = json!({
+            "data": [
+                {"id": "other", "context_length": 1024},
+                {"id": "model-2", "context_length": 2048}
+            ]
+        });
+        let (key, capabilities) = map_splash_models(&response, Some("model-2")).unwrap();
+        assert_eq!(key, "model-2");
+        assert_eq!(capabilities.context_length, Some(2048));
+
+        let upstream_only = json!({
+            "data": [{"id": "org/model-GGUF:Q4", "context_length": 4096}]
+        });
+        let (key, capabilities) = map_splash_models(&upstream_only, Some("model-3")).unwrap();
+        assert_eq!(key, "model-3");
+        assert_eq!(capabilities.context_length, Some(4096));
     }
 }

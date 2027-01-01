@@ -9,7 +9,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::{
@@ -134,6 +134,8 @@ struct ModelView {
     default: bool,
     generation_defaults: Option<catalog::GenerationDefaults>,
     lora: Option<catalog::Lora>,
+    capabilities: Option<catalog::ModelCapabilities>,
+    max_completion_tokens: Option<u64>,
     created_at: Option<String>,
     availability: Option<serde_json::Value>,
 }
@@ -148,6 +150,8 @@ impl ModelView {
             default: info.is_default,
             generation_defaults: info.generation_defaults,
             lora: info.lora,
+            capabilities: info.capabilities,
+            max_completion_tokens: info.max_completion_tokens,
             created_at: info.created_at,
             availability: None,
         }
@@ -168,6 +172,7 @@ struct CreateModelRequest {
     name: Option<String>,
     generation_defaults: Option<catalog::GenerationDefaults>,
     lora: Option<catalog::Lora>,
+    max_completion_tokens: Option<u64>,
     default: Option<bool>,
 }
 
@@ -213,6 +218,7 @@ struct UpdateModelRequest {
     name: Option<String>,
     generation_defaults: Option<Option<catalog::GenerationDefaults>>,
     lora: Option<Option<catalog::Lora>>,
+    max_completion_tokens: Option<Option<u64>>,
     default: Option<bool>,
 }
 
@@ -589,21 +595,79 @@ async fn proxy_deps(
 
 async fn public_models(
     State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_role(&pool, &headers, Role::Api).await?;
+    if let Some((key, capabilities)) = manager.fetch_upstream_model_capabilities().await {
+        let current = catalog::get(&pool, &key).await.ok().flatten();
+        let changed = current
+            .as_ref()
+            .is_some_and(|info| info.capabilities.as_ref() != Some(&capabilities));
+        if changed && let Err(error) = catalog::set_capabilities(&pool, &key, &capabilities).await {
+            eprintln!("Failed to store model capabilities: {error:#}");
+        }
+    }
     let models = catalog::list(&pool).await?;
-    let data = models
-        .into_iter()
-        .map(|model| {
-            json!({
-                "id": model.id,
-                "object": "model",
-                "name": model.name
-            })
-        })
-        .collect::<Vec<_>>();
+    let data = models.iter().map(public_model_json).collect::<Vec<_>>();
     Ok(Json(json!({"object": "list", "data": data})))
+}
+
+/// Maps a catalog model to the OpenAI-compatible model entry, extended with
+/// OpenRouter-style metadata (`context_length`, `architecture`, `reasoning`,
+/// `top_provider`).
+fn public_model_json(model: &catalog::ModelInfo) -> Value {
+    let mut entry = json!({
+        "id": model.id,
+        "object": "model",
+        "name": model.name,
+    });
+    let object = entry.as_object_mut().expect("model entry is an object");
+    let capabilities = model.capabilities.as_ref();
+    let context_length = capabilities.and_then(|capabilities| capabilities.context_length);
+    if let Some(capabilities) = capabilities {
+        if let Some(modalities) = &capabilities.input_modalities {
+            object.insert(
+                "architecture".into(),
+                json!({
+                    "modality": format!("{}->text", modalities.join("+")),
+                    "input_modalities": modalities,
+                    "output_modalities": ["text"],
+                }),
+            );
+        }
+        if let Some(reasoning) = &capabilities.reasoning {
+            let mut value = serde_json::Map::new();
+            value.insert("mandatory".into(), json!(reasoning.mandatory));
+            value.insert("default_enabled".into(), json!(reasoning.default_enabled));
+            value.insert(
+                "supported_efforts".into(),
+                json!(reasoning.supported_efforts),
+            );
+            if let Some(default) = &reasoning.default_effort {
+                value.insert("default_effort".into(), json!(default));
+            }
+            object.insert("reasoning".into(), Value::Object(value));
+            object.insert(
+                "supported_parameters".into(),
+                json!(["reasoning", "reasoning_effort"]),
+            );
+        }
+    }
+    if let Some(context_length) = context_length {
+        object.insert("context_length".into(), json!(context_length));
+    }
+    if context_length.is_some() || model.max_completion_tokens.is_some() {
+        let mut top_provider = serde_json::Map::new();
+        if let Some(context_length) = context_length {
+            top_provider.insert("context_length".into(), json!(context_length));
+        }
+        if let Some(max_completion_tokens) = model.max_completion_tokens {
+            top_provider.insert("max_completion_tokens".into(), json!(max_completion_tokens));
+        }
+        object.insert("top_provider".into(), Value::Object(top_provider));
+    }
+    entry
 }
 
 async fn list_models(
@@ -656,6 +720,7 @@ async fn create_model(
             name,
             generation_defaults: request.generation_defaults,
             lora: request.lora,
+            max_completion_tokens: request.max_completion_tokens,
         },
         request.default.unwrap_or(false),
     )
@@ -733,6 +798,7 @@ async fn update_model(
         name: request.name,
         generation_defaults: request.generation_defaults,
         lora: request.lora,
+        max_completion_tokens: request.max_completion_tokens,
     };
     if update.is_empty() && request.default.is_none() {
         return Err(ApiError::BadRequest(
@@ -1101,5 +1167,72 @@ mod tests {
             stats,
         ));
         let _router = router(pool, manager);
+    }
+
+    #[test]
+    fn public_model_json_includes_openrouter_metadata() {
+        let model = catalog::ModelInfo {
+            key: "model-1".into(),
+            id: "org/model".into(),
+            hugging_face_id: "org/model-GGUF:Q4".into(),
+            name: "Model".into(),
+            is_default: true,
+            generation_defaults: None,
+            lora: None,
+            capabilities: Some(catalog::ModelCapabilities {
+                context_length: Some(131072),
+                input_modalities: Some(vec!["text".into(), "image".into(), "file".into()]),
+                reasoning: Some(catalog::ReasoningCapabilities {
+                    default_enabled: true,
+                    mandatory: false,
+                    supported_efforts: vec!["none".into(), "low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                }),
+            }),
+            max_completion_tokens: Some(32768),
+            created_at: None,
+        };
+        let value = public_model_json(&model);
+        assert_eq!(value["id"], "org/model");
+        assert_eq!(value["context_length"], 131072);
+        assert_eq!(value["architecture"]["modality"], "text+image+file->text");
+        assert_eq!(
+            value["architecture"]["input_modalities"],
+            json!(["text", "image", "file"])
+        );
+        assert_eq!(value["reasoning"]["mandatory"], false);
+        assert_eq!(value["reasoning"]["default_enabled"], true);
+        assert_eq!(
+            value["reasoning"]["supported_efforts"],
+            json!(["none", "low", "high"])
+        );
+        assert_eq!(value["reasoning"]["default_effort"], "low");
+        assert_eq!(value["top_provider"]["max_completion_tokens"], 32768);
+        assert_eq!(value["top_provider"]["context_length"], 131072);
+        assert_eq!(
+            value["supported_parameters"],
+            json!(["reasoning", "reasoning_effort"])
+        );
+    }
+
+    #[test]
+    fn public_model_json_omits_unknown_metadata() {
+        let model = catalog::ModelInfo {
+            key: "model-1".into(),
+            id: "plain".into(),
+            hugging_face_id: "org/plain".into(),
+            name: "Plain".into(),
+            is_default: false,
+            generation_defaults: None,
+            lora: None,
+            capabilities: None,
+            max_completion_tokens: None,
+            created_at: None,
+        };
+        let value = public_model_json(&model);
+        assert_eq!(
+            value,
+            json!({"id": "plain", "object": "model", "name": "Plain"})
+        );
     }
 }

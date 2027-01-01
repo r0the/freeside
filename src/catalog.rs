@@ -85,6 +85,31 @@ fn validate_lora_location(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// Model metadata observed from Splash and published via the OpenAI-compatible
+/// `/v1/models` endpoint (in OpenRouter shape). Stored as JSON in the catalog.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelCapabilities {
+    pub context_length: Option<u64>,
+    pub input_modalities: Option<Vec<String>>,
+    pub reasoning: Option<ReasoningCapabilities>,
+}
+
+impl ModelCapabilities {
+    pub fn is_empty(&self) -> bool {
+        self.context_length.is_none() && self.input_modalities.is_none() && self.reasoning.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReasoningCapabilities {
+    pub default_enabled: bool,
+    pub mandatory: bool,
+    pub supported_efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelInput {
     /// OpenAI-compatible model id; defaults to `hugging_face_id` when absent.
@@ -93,6 +118,7 @@ pub struct ModelInput {
     pub name: String,
     pub generation_defaults: Option<GenerationDefaults>,
     pub lora: Option<Lora>,
+    pub max_completion_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +131,8 @@ pub struct ModelInfo {
     pub is_default: bool,
     pub generation_defaults: Option<GenerationDefaults>,
     pub lora: Option<Lora>,
+    pub capabilities: Option<ModelCapabilities>,
+    pub max_completion_tokens: Option<u64>,
     pub created_at: Option<String>,
 }
 
@@ -114,6 +142,7 @@ pub struct ModelUpdate {
     pub name: Option<String>,
     pub generation_defaults: Option<Option<GenerationDefaults>>,
     pub lora: Option<Option<Lora>>,
+    pub max_completion_tokens: Option<Option<u64>>,
 }
 
 impl ModelUpdate {
@@ -122,6 +151,7 @@ impl ModelUpdate {
             && self.name.is_none()
             && self.generation_defaults.is_none()
             && self.lora.is_none()
+            && self.max_completion_tokens.is_none()
     }
 
     fn validate(&self) -> Result<()> {
@@ -141,8 +171,20 @@ impl ModelUpdate {
         if let Some(Some(lora)) = &self.lora {
             lora.validate()?;
         }
+        if let Some(Some(value)) = self.max_completion_tokens {
+            validate_max_completion_tokens(value)?;
+        }
         Ok(())
     }
+}
+
+pub const MAX_COMPLETION_TOKENS_LIMIT: u64 = 10_000_000;
+
+pub fn validate_max_completion_tokens(value: u64) -> Result<()> {
+    if value == 0 || value > MAX_COMPLETION_TOKENS_LIMIT {
+        bail!("maxCompletionTokens must be between 1 and {MAX_COMPLETION_TOKENS_LIMIT}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,6 +217,9 @@ fn validate_input(input: &ModelInput) -> Result<()> {
     if let Some(lora) = &input.lora {
         lora.validate()?;
     }
+    if let Some(value) = input.max_completion_tokens {
+        validate_max_completion_tokens(value)?;
+    }
     Ok(())
 }
 
@@ -190,6 +235,12 @@ fn parse_lora(raw: Option<String>) -> Result<Option<Lora>> {
         .map_err(Into::into)
 }
 
+fn parse_capabilities(raw: Option<String>) -> Result<Option<ModelCapabilities>> {
+    raw.map(|value| serde_json::from_str(&value))
+        .transpose()
+        .map_err(Into::into)
+}
+
 type ModelRow = (
     String,
     String,
@@ -199,10 +250,23 @@ type ModelRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<i64>,
 );
 
 fn info_from_row(row: ModelRow) -> Result<ModelInfo> {
-    let (key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at) = row;
+    let (
+        key,
+        id,
+        hugging_face_id,
+        name,
+        is_default,
+        generation_defaults,
+        lora,
+        created_at,
+        capabilities,
+        max_completion_tokens,
+    ) = row;
     Ok(ModelInfo {
         key,
         id,
@@ -211,6 +275,8 @@ fn info_from_row(row: ModelRow) -> Result<ModelInfo> {
         is_default: is_default != 0,
         generation_defaults: parse_generation_defaults(generation_defaults)?,
         lora: parse_lora(lora)?,
+        capabilities: parse_capabilities(capabilities)?,
+        max_completion_tokens: max_completion_tokens.map(|value| value.max(0) as u64),
         created_at,
     })
 }
@@ -300,7 +366,8 @@ pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model
 
 pub async fn get(pool: &SqlitePool, key: &str) -> Result<Option<ModelInfo>> {
     let row = sqlx::query_as::<_, ModelRow>(
-        "SELECT key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at
+        "SELECT key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at,
+                capabilities, max_completion_tokens
          FROM models WHERE key = ?",
     )
     .bind(key)
@@ -314,7 +381,8 @@ pub async fn get(pool: &SqlitePool, key: &str) -> Result<Option<ModelInfo>> {
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<ModelInfo>> {
     let rows = sqlx::query_as::<_, ModelRow>(
-        "SELECT key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at
+        "SELECT key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at,
+                capabilities, max_completion_tokens
          FROM models ORDER BY name",
     )
     .fetch_all(pool)
@@ -409,8 +477,9 @@ pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Re
     }
     sqlx::query(
         "INSERT INTO models
-         (key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         (key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at,
+          max_completion_tokens)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&key)
     .bind(&id)
@@ -420,6 +489,7 @@ pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Re
     .bind(&generation_defaults)
     .bind(&lora)
     .bind(crate::stats::now_iso())
+    .bind(input.max_completion_tokens.map(|value| value as i64))
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
@@ -503,8 +573,30 @@ pub async fn update(
             .execute(&mut *transaction)
             .await?;
     }
+    if let Some(value) = update.max_completion_tokens {
+        sqlx::query("UPDATE models SET max_completion_tokens = ? WHERE key = ?")
+            .bind(value.map(|value| value as i64))
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+    }
     transaction.commit().await?;
     get(pool, key).await
+}
+
+/// Stores metadata observed from Splash for a catalog model.
+pub async fn set_capabilities(
+    pool: &SqlitePool,
+    key: &str,
+    capabilities: &ModelCapabilities,
+) -> Result<()> {
+    let value = serde_json::to_string(capabilities)?;
+    sqlx::query("UPDATE models SET capabilities = ? WHERE key = ?")
+        .bind(value)
+        .bind(key)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn remove(
@@ -630,6 +722,7 @@ mod tests {
             name: name.into(),
             generation_defaults: None,
             lora: None,
+            max_completion_tokens: None,
         }
     }
 
@@ -869,6 +962,7 @@ mod tests {
                     revision: None,
                     path: None,
                 })),
+                ..ModelUpdate::default()
             },
         )
         .await?
@@ -900,6 +994,62 @@ mod tests {
                 .await?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stores_and_clears_max_completion_tokens_and_capabilities() -> Result<()> {
+        let pool = test_pool().await?;
+        let mut created = input("org/one", "One");
+        created.max_completion_tokens = Some(32768);
+        let created = add(&pool, created, true).await?;
+        assert_eq!(created.max_completion_tokens, Some(32768));
+
+        let capabilities = ModelCapabilities {
+            context_length: Some(131072),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            reasoning: Some(ReasoningCapabilities {
+                default_enabled: true,
+                mandatory: false,
+                supported_efforts: vec!["none".into(), "low".into()],
+                default_effort: Some("low".into()),
+            }),
+        };
+        set_capabilities(&pool, &created.key, &capabilities).await?;
+        let stored = get(&pool, &created.key).await?.unwrap();
+        assert_eq!(stored.capabilities.as_ref(), Some(&capabilities));
+
+        let updated = update(
+            &pool,
+            &created.key,
+            ModelUpdate {
+                max_completion_tokens: Some(Some(8192)),
+                ..ModelUpdate::default()
+            },
+        )
+        .await?
+        .unwrap();
+        assert_eq!(updated.max_completion_tokens, Some(8192));
+
+        let cleared = update(
+            &pool,
+            &created.key,
+            ModelUpdate {
+                max_completion_tokens: Some(None),
+                ..ModelUpdate::default()
+            },
+        )
+        .await?
+        .unwrap();
+        assert_eq!(cleared.max_completion_tokens, None);
+        assert_eq!(cleared.capabilities.as_ref(), Some(&capabilities));
+
+        let mut invalid = input("org/two", "Two");
+        invalid.max_completion_tokens = Some(0);
+        assert!(add(&pool, invalid, false).await.is_err());
+        let mut too_large = input("org/three", "Three");
+        too_large.max_completion_tokens = Some(MAX_COMPLETION_TOKENS_LIMIT + 1);
+        assert!(add(&pool, too_large, false).await.is_err());
         Ok(())
     }
 

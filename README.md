@@ -7,8 +7,8 @@ chat endpoint, and administration APIs for users, API keys, and models.
 The web GUI includes live status, per-model and time-range statistics, Splash
 logs, dependency information, chat, user/API-key administration, and full model
 catalog management (add from curated presets and edit via dialogs, including
-OpenAI model ID, name, generation defaults, LoRA settings, and default
-selection; models can only be added from the curated preset catalog
+OpenAI model ID, name, generation defaults, LoRA settings, max completion
+tokens, and default selection; models can only be added from the curated preset catalog
 (model family → format → variant, ordered by quantization type); the Hugging
 Face ID is fixed after creation; plus
 download and cancel, model switch, LoRA download, tombstone removal, and
@@ -33,6 +33,22 @@ OpenAI API requests resolve `model` by `id` first, then `name`. Unmatched
 values are rejected; requests without `model` use the default model.
 Administration routes accept `key` as well. The upstream request body always
 carries the internal `key`.
+
+## Model metadata
+
+`GET /v1/models` returns `id`, `object` and `name`, extended with
+OpenRouter-style metadata when known:
+
+- `context_length`
+- `architecture`: `modality`, `input_modalities`, `output_modalities`
+- `reasoning`: `mandatory`, `default_enabled`, `supported_efforts`,
+  `default_effort`, plus `supported_parameters`
+- `top_provider`: `context_length`, `max_completion_tokens`
+
+Capabilities come from Splash's `/v1/models` response for the loaded model and
+are cached per catalog model. `maxCompletionTokens` is an optional per-model
+catalog setting (editable in the web GUI) and is published as
+`top_provider.max_completion_tokens`. Unknown fields are omitted.
 
 ## Local setup
 

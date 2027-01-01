@@ -44,6 +44,8 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
             is_default INTEGER NOT NULL DEFAULT 0,
             generation_defaults TEXT,
             lora TEXT,
+            capabilities TEXT,
+            max_completion_tokens INTEGER,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
         "CREATE TABLE IF NOT EXISTS removed_models (
@@ -83,6 +85,8 @@ async fn migrate_models_table(pool: &SqlitePool) -> Result<()> {
         &[
             ("generation_defaults", "TEXT"),
             ("lora", "TEXT"),
+            ("capabilities", "TEXT"),
+            ("max_completion_tokens", "INTEGER"),
             ("created_at", "TEXT NOT NULL DEFAULT ''"),
         ],
     )
@@ -240,11 +244,12 @@ mod tests {
         assert_eq!(aliases_table, 0);
         let columns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('models')
-             WHERE name IN ('generation_defaults', 'lora', 'created_at', 'hugging_face_id')",
+             WHERE name IN ('generation_defaults', 'lora', 'created_at', 'hugging_face_id',
+                            'capabilities', 'max_completion_tokens')",
         )
         .fetch_one(&pool)
         .await?;
-        assert_eq!(columns, 4);
+        assert_eq!(columns, 6);
         Ok(())
     }
 
