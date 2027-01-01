@@ -129,6 +129,7 @@ struct CreatedApiKeyView {
 struct ModelView {
     key: String,
     id: String,
+    hugging_face_id: String,
     name: String,
     aliases: Vec<String>,
     default: bool,
@@ -143,6 +144,7 @@ impl ModelView {
         Self {
             key: info.key,
             id: info.id,
+            hugging_face_id: info.hugging_face_id,
             name: info.name,
             aliases: info.aliases,
             default: info.is_default,
@@ -163,6 +165,7 @@ impl ModelView {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateModelRequest {
     id: Option<String>,
+    hugging_face_id: Option<String>,
     preset: Option<String>,
     name: Option<String>,
     aliases: Option<Vec<String>>,
@@ -209,6 +212,7 @@ struct WeightDeleteRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateModelRequest {
+    id: Option<String>,
     name: Option<String>,
     aliases: Option<Vec<String>>,
     generation_defaults: Option<Option<catalog::GenerationDefaults>>,
@@ -597,7 +601,7 @@ async fn public_models(
         .into_iter()
         .map(|model| {
             json!({
-                "id": model.key,
+                "id": model.id,
                 "object": "model",
                 "name": model.name,
                 "aliases": model.aliases
@@ -622,27 +626,30 @@ async fn create_model(
     Json(request): Json<CreateModelRequest>,
 ) -> ApiResult<Json<ModelView>> {
     require_role(&pool, &headers, Role::Admin).await?;
-    if request.preset.is_some() && request.id.is_some() {
+    if request.preset.is_some() && request.hugging_face_id.is_some() {
         return Err(ApiError::BadRequest(
-            "preset and id are mutually exclusive".to_string(),
+            "preset and huggingFaceId are mutually exclusive".to_string(),
         ));
     }
     let preset = match request.preset.as_deref() {
         Some(id) => Some(
-            crate::model_presets::preset_by_id(id)
+            crate::model_presets::preset_by_hugging_face_id(id)
                 .ok_or_else(|| ApiError::BadRequest("Unknown model preset".to_string()))?,
         ),
         None => None,
     };
-    let id = request
-        .id
-        .or_else(|| preset.as_ref().map(|preset| preset.id.clone()))
-        .ok_or_else(|| ApiError::BadRequest("id is required".to_string()))?;
-    validate_model_id(&id)?;
+    let hugging_face_id = request
+        .hugging_face_id
+        .or_else(|| preset.as_ref().map(|preset| preset.hugging_face_id.clone()))
+        .ok_or_else(|| ApiError::BadRequest("huggingFaceId is required".to_string()))?;
+    validate_model_id(&hugging_face_id, "huggingFaceId")?;
+    if let Some(id) = &request.id {
+        validate_model_id(id, "id")?;
+    }
     let name = request
         .name
         .or_else(|| preset.as_ref().map(|preset| preset.name.clone()))
-        .unwrap_or_else(|| id.clone());
+        .unwrap_or_else(|| hugging_face_id.clone());
     validate_name(&name, "name")?;
     let aliases = request
         .aliases
@@ -663,7 +670,8 @@ async fn create_model(
     let model = catalog::add(
         &pool,
         catalog::ModelInput {
-            id,
+            id: request.id,
+            hugging_face_id,
             name,
             aliases,
             generation_defaults: request.generation_defaults,
@@ -703,7 +711,7 @@ async fn admin_catalog(
     let models: Vec<ModelView> = models
         .into_iter()
         .map(|model| {
-            let availability = manager.model_availability(&model.key, &model.id);
+            let availability = manager.model_availability(&model.key, &model.hugging_face_id);
             ModelView::from_info(model).with_availability(availability)
         })
         .collect();
@@ -740,6 +748,7 @@ async fn update_model(
         .await?
         .ok_or(ApiError::NotFound)?;
     let update = catalog::ModelUpdate {
+        id: request.id,
         name: request.name,
         aliases: request.aliases,
         generation_defaults: request.generation_defaults,
@@ -749,6 +758,9 @@ async fn update_model(
         return Err(ApiError::BadRequest(
             "At least one field is required".to_string(),
         ));
+    }
+    if let Some(id) = &update.id {
+        validate_model_id(id, "id")?;
     }
     if let Some(name) = &update.name {
         validate_name(name, "name")?;
@@ -924,7 +936,10 @@ async fn delete_model_weights(
         )));
     }
     let active = catalog::list(&pool).await?;
-    if active.iter().any(|model| model.id == removed.id) {
+    if active
+        .iter()
+        .any(|model| model.hugging_face_id == removed.hugging_face_id)
+    {
         return Err(ApiError::Conflict(
             "Weights are still used by an active catalog model".to_string(),
         ));
@@ -936,7 +951,7 @@ async fn delete_model_weights(
             "Model is currently loaded or downloading".to_string(),
         ));
     }
-    let model_id = removed.id.clone();
+    let model_id = removed.hugging_face_id.clone();
     let removal = tokio::task::spawn_blocking(move || crate::weights::remove_model(&model_id))
         .await
         .map_err(|_| ApiError::Internal)?
@@ -945,6 +960,7 @@ async fn delete_model_weights(
         "object": "model.weights.delete",
         "key": removed.key,
         "id": removed.id,
+        "huggingFaceId": removed.hugging_face_id,
         "name": removed.name,
         "pinOwnersRemoved": removal.pin_owners_removed,
         "pinsRemoved": removal.pins_removed,
@@ -964,7 +980,7 @@ async fn require_model(pool: &SqlitePool, key: &str) -> ApiResult<catalog::Model
         .ok_or(ApiError::NotFound)?;
     Ok(catalog::Model {
         key: info.key,
-        id: info.id,
+        hugging_face_id: info.hugging_face_id,
         name: info.name,
     })
 }
@@ -1062,15 +1078,15 @@ fn validate_name(value: &str, field: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn validate_model_id(value: &str) -> Result<(), ApiError> {
+fn validate_model_id(value: &str, field: &str) -> Result<(), ApiError> {
     if value.is_empty()
         || value.len() > 256
         || value.trim() != value
         || value.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(ApiError::BadRequest(
-            "id must contain 1 to 256 printable non-whitespace characters".to_string(),
-        ));
+        return Err(ApiError::BadRequest(format!(
+            "{field} must contain 1 to 256 printable non-whitespace characters"
+        )));
     }
     Ok(())
 }

@@ -39,6 +39,7 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS models (
             key TEXT PRIMARY KEY,
             id TEXT NOT NULL,
+            hugging_face_id TEXT NOT NULL,
             name TEXT NOT NULL UNIQUE,
             is_default INTEGER NOT NULL DEFAULT 0,
             generation_defaults TEXT,
@@ -53,6 +54,7 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS removed_models (
             key TEXT PRIMARY KEY,
             id TEXT NOT NULL,
+            hugging_face_id TEXT NOT NULL,
             name TEXT NOT NULL,
             aliases TEXT NOT NULL DEFAULT '[]',
             deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -81,22 +83,80 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
 
 /// Adds the typed catalog columns to databases created by older releases.
 async fn migrate_models_table(pool: &SqlitePool) -> Result<()> {
-    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('models')")
-        .fetch_all(pool)
-        .await?;
-    for (column, definition) in [
-        ("generation_defaults", "TEXT"),
-        ("lora", "TEXT"),
-        ("created_at", "TEXT NOT NULL DEFAULT ''"),
-    ] {
-        if !columns.iter().any(|existing| existing == column) {
+    add_missing_columns(
+        pool,
+        "models",
+        &[
+            ("generation_defaults", "TEXT"),
+            ("lora", "TEXT"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    )
+    .await?;
+    rename_upstream_id_columns(pool, "models").await?;
+    rename_upstream_id_columns(pool, "removed_models").await?;
+    Ok(())
+}
+
+async fn add_missing_columns(
+    pool: &SqlitePool,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<()> {
+    let existing: Vec<String> =
+        sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .fetch_all(pool)
+            .await?;
+    for (column, definition) in columns {
+        if !existing.iter().any(|name| name == column) {
             sqlx::query(&format!(
-                "ALTER TABLE models ADD COLUMN {column} {definition}"
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
             ))
             .execute(pool)
             .await?;
         }
     }
+    Ok(())
+}
+
+/// Older releases stored the Hugging Face model id in `id`. The OpenAI model id
+/// now lives in `id` and the upstream id in `hugging_face_id`; existing rows keep
+/// their old value as the OpenAI id by default.
+async fn rename_upstream_id_columns(pool: &SqlitePool, table: &str) -> Result<()> {
+    let existing: Vec<String> =
+        sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .fetch_all(pool)
+            .await?;
+    let has_hugging_face_id = existing.iter().any(|name| name == "hugging_face_id");
+    let mut has_id = existing.iter().any(|name| name == "id");
+    if !has_hugging_face_id {
+        if has_id {
+            sqlx::query(&format!(
+                "ALTER TABLE {table} RENAME COLUMN id TO hugging_face_id"
+            ))
+            .execute(pool)
+            .await?;
+            has_id = false;
+        } else {
+            sqlx::query(&format!(
+                "ALTER TABLE {table} ADD COLUMN hugging_face_id TEXT NOT NULL DEFAULT ''"
+            ))
+            .execute(pool)
+            .await?;
+        }
+    }
+    if !has_id {
+        sqlx::query(&format!(
+            "ALTER TABLE {table} ADD COLUMN id TEXT NOT NULL DEFAULT ''"
+        ))
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(&format!(
+        "UPDATE {table} SET id = hugging_face_id WHERE id = ''"
+    ))
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -162,11 +222,11 @@ mod tests {
         assert_eq!(tables, 9);
         let columns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('models')
-             WHERE name IN ('generation_defaults', 'lora', 'created_at')",
+             WHERE name IN ('generation_defaults', 'lora', 'created_at', 'hugging_face_id')",
         )
         .fetch_one(&pool)
         .await?;
-        assert_eq!(columns, 3);
+        assert_eq!(columns, 4);
         Ok(())
     }
 
@@ -186,14 +246,54 @@ mod tests {
         )
         .execute(&pool)
         .await?;
+        sqlx::query(
+            "INSERT INTO models (key, id, name, is_default)
+             VALUES ('model-1', 'org/model', 'Model', 1)",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE removed_models (
+                key TEXT PRIMARY KEY,
+                id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                aliases TEXT NOT NULL DEFAULT '[]',
+                deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO removed_models (key, id, name) VALUES ('model-0', 'org/old', 'Old')",
+        )
+        .execute(&pool)
+        .await?;
         init(&pool).await?;
         let columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('models') ORDER BY cid")
                 .fetch_all(&pool)
                 .await?;
-        for expected in ["generation_defaults", "lora", "created_at"] {
+        for expected in [
+            "generation_defaults",
+            "lora",
+            "created_at",
+            "hugging_face_id",
+            "id",
+        ] {
             assert!(columns.iter().any(|column| column == expected));
         }
+        let (id, hugging_face_id): (String, String) =
+            sqlx::query_as("SELECT id, hugging_face_id FROM models WHERE key = 'model-1'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(id, "org/model");
+        assert_eq!(hugging_face_id, "org/model");
+        let (id, hugging_face_id): (String, String) =
+            sqlx::query_as("SELECT id, hugging_face_id FROM removed_models WHERE key = 'model-0'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(id, "org/old");
+        assert_eq!(hugging_face_id, "org/old");
         Ok(())
     }
 }

@@ -14,9 +14,10 @@ pub async fn report(pool: &SqlitePool, splash_command: &str) -> Value {
     let entries: Vec<Value> = models
         .into_iter()
         .map(|model| {
-            let available = model_available(&model.id);
+            let available = model_available(&model.hugging_face_id);
             json!({
                 "id": model.id,
+                "huggingFaceId": model.hugging_face_id,
                 "name": model.name,
                 "available": available,
                 "sizeBytes": null,

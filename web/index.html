@@ -374,8 +374,10 @@
           <option value="">Choose a preset…</option>
         </select>
         <div class="form-grid">
-          <label for="model-id">Model ID</label>
-          <input id="model-id" name="id" placeholder="organization/model" required>
+          <label for="model-hugging-face-id">Hugging Face ID</label>
+          <input id="model-hugging-face-id" name="huggingFaceId" placeholder="organization/model" required>
+          <label for="model-id">Model ID <span class="label-hint">OpenAI API · defaults to Hugging Face ID</span></label>
+          <input id="model-id" name="id" placeholder="Optional">
           <label for="model-name">Display name</label>
           <input id="model-name" name="name" placeholder="Model name" required>
           <label for="model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
@@ -412,8 +414,10 @@
         <div class="form-grid">
           <span class="form-label">Key</span>
           <code id="edit-model-key-display" class="readonly-value"></code>
-          <span class="form-label">Model ID</span>
-          <code id="edit-model-id-display" class="readonly-value"></code>
+          <span class="form-label">Hugging Face ID</span>
+          <code id="edit-model-hugging-face-id-display" class="readonly-value"></code>
+          <label for="edit-model-id">Model ID <span class="label-hint">OpenAI API</span></label>
+          <input id="edit-model-id" name="id" placeholder="OpenAI model id" required>
           <label for="edit-model-name">Display name</label>
           <input id="edit-model-name" name="name" placeholder="Model name" required>
           <label for="edit-model-aliases">Aliases <span class="label-hint">comma-separated</span></label>

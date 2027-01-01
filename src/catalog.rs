@@ -7,7 +7,8 @@ use sqlx::SqlitePool;
 #[derive(Debug, Clone)]
 pub struct Model {
     pub key: String,
-    pub id: String,
+    /// Upstream model id used by Splash and the Hugging Face cache.
+    pub hugging_face_id: String,
     pub name: String,
 }
 
@@ -86,7 +87,9 @@ fn validate_lora_location(value: &str, field: &str) -> Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct ModelInput {
-    pub id: String,
+    /// OpenAI-compatible model id; defaults to `hugging_face_id` when absent.
+    pub id: Option<String>,
+    pub hugging_face_id: String,
     pub name: String,
     pub aliases: Vec<String>,
     pub generation_defaults: Option<GenerationDefaults>,
@@ -98,6 +101,7 @@ pub struct ModelInput {
 pub struct ModelInfo {
     pub key: String,
     pub id: String,
+    pub hugging_face_id: String,
     pub name: String,
     pub aliases: Vec<String>,
     pub is_default: bool,
@@ -108,6 +112,7 @@ pub struct ModelInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelUpdate {
+    pub id: Option<String>,
     pub name: Option<String>,
     pub aliases: Option<Vec<String>>,
     pub generation_defaults: Option<Option<GenerationDefaults>>,
@@ -116,13 +121,19 @@ pub struct ModelUpdate {
 
 impl ModelUpdate {
     pub fn is_empty(&self) -> bool {
-        self.name.is_none()
+        self.id.is_none()
+            && self.name.is_none()
             && self.aliases.is_none()
             && self.generation_defaults.is_none()
             && self.lora.is_none()
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(id) = &self.id
+            && (id.trim().is_empty() || id.trim() != id)
+        {
+            bail!("id must be a non-empty value without surrounding whitespace");
+        }
         if let Some(name) = &self.name
             && (name.trim().is_empty() || name.trim() != name)
         {
@@ -150,14 +161,22 @@ impl ModelUpdate {
 pub struct RemovedModel {
     pub key: String,
     pub id: String,
+    pub hugging_face_id: String,
     pub name: String,
     pub aliases: Vec<String>,
     pub deleted_at: String,
 }
 
 fn validate_input(input: &ModelInput) -> Result<()> {
-    if input.id.trim().is_empty() || input.id.trim() != input.id {
+    if let Some(id) = &input.id
+        && (id.trim().is_empty() || id.trim() != id)
+    {
         bail!("id must be a non-empty value without surrounding whitespace");
+    }
+    if input.hugging_face_id.trim().is_empty()
+        || input.hugging_face_id.trim() != input.hugging_face_id
+    {
+        bail!("huggingFaceId must be a non-empty value without surrounding whitespace");
     }
     if input.name.trim().is_empty() || input.name.trim() != input.name {
         bail!("name must be a non-empty value without surrounding whitespace");
@@ -197,23 +216,24 @@ async fn aliases_for(pool: &SqlitePool, key: &str) -> Result<Vec<String>> {
     )
 }
 
-async fn info_from_row(
-    pool: &SqlitePool,
-    row: (
-        String,
-        String,
-        String,
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ),
-) -> Result<ModelInfo> {
-    let (key, id, name, is_default, generation_defaults, lora, created_at) = row;
+type ModelRow = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+async fn info_from_row(pool: &SqlitePool, row: ModelRow) -> Result<ModelInfo> {
+    let (key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at) = row;
     Ok(ModelInfo {
         aliases: aliases_for(pool, &key).await?,
         key,
         id,
+        hugging_face_id,
         name,
         is_default: is_default != 0,
         generation_defaults: parse_generation_defaults(generation_defaults)?,
@@ -234,9 +254,11 @@ pub async fn ensure_default_from_env(pool: &SqlitePool) -> Result<()> {
         .await?;
     if count == 0 {
         sqlx::query(
-            "INSERT INTO models (key, id, name, is_default, created_at) VALUES (?, ?, ?, 1, ?)",
+            "INSERT INTO models (key, id, hugging_face_id, name, is_default, created_at)
+             VALUES (?, ?, ?, ?, 1, ?)",
         )
         .bind("model-1")
+        .bind(&model)
         .bind(&model)
         .bind(&model)
         .bind(crate::stats::now_iso())
@@ -246,16 +268,17 @@ pub async fn ensure_default_from_env(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// Resolves a requested model name. Precedence:
+/// 1. the OpenAI-compatible model id (`models.id`),
+/// 2. a configured alias,
+/// 3. legacy fallbacks: internal key, display name, Hugging Face id.
 pub async fn resolve_key(pool: &SqlitePool, requested: &str) -> Result<Option<String>> {
-    let direct: Option<String> =
-        sqlx::query_scalar("SELECT key FROM models WHERE key = ? OR name = ? OR id = ? LIMIT 1")
-            .bind(requested)
-            .bind(requested)
-            .bind(requested)
-            .fetch_optional(pool)
-            .await?;
-    if direct.is_some() {
-        return Ok(direct);
+    let by_id: Option<String> = sqlx::query_scalar("SELECT key FROM models WHERE id = ? LIMIT 1")
+        .bind(requested)
+        .fetch_optional(pool)
+        .await?;
+    if by_id.is_some() {
+        return Ok(by_id);
     }
     let alias: Option<String> = sqlx::query_scalar(
         "SELECT m.key FROM models m
@@ -265,7 +288,18 @@ pub async fn resolve_key(pool: &SqlitePool, requested: &str) -> Result<Option<St
     .bind(requested)
     .fetch_optional(pool)
     .await?;
-    Ok(alias)
+    if alias.is_some() {
+        return Ok(alias);
+    }
+    let fallback: Option<String> = sqlx::query_scalar(
+        "SELECT key FROM models WHERE key = ? OR name = ? OR hugging_face_id = ? LIMIT 1",
+    )
+    .bind(requested)
+    .bind(requested)
+    .bind(requested)
+    .fetch_optional(pool)
+    .await?;
+    Ok(fallback)
 }
 
 pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model> {
@@ -280,30 +314,24 @@ pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model
     let Some(key) = key else {
         bail!("Model not found");
     };
-    let row: Option<(String, String)> = sqlx::query_as("SELECT id, name FROM models WHERE key = ?")
-        .bind(&key)
-        .fetch_optional(pool)
-        .await?;
-    let Some((id, name)) = row else {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT hugging_face_id, name FROM models WHERE key = ?")
+            .bind(&key)
+            .fetch_optional(pool)
+            .await?;
+    let Some((hugging_face_id, name)) = row else {
         bail!("Model not found");
     };
-    Ok(Model { key, id, name })
+    Ok(Model {
+        key,
+        hugging_face_id,
+        name,
+    })
 }
 
 pub async fn get(pool: &SqlitePool, key: &str) -> Result<Option<ModelInfo>> {
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ),
-    >(
-        "SELECT key, id, name, is_default, generation_defaults, lora, created_at
+    let row = sqlx::query_as::<_, ModelRow>(
+        "SELECT key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at
          FROM models WHERE key = ?",
     )
     .bind(key)
@@ -316,19 +344,8 @@ pub async fn get(pool: &SqlitePool, key: &str) -> Result<Option<ModelInfo>> {
 }
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<ModelInfo>> {
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ),
-    >(
-        "SELECT key, id, name, is_default, generation_defaults, lora, created_at
+    let rows = sqlx::query_as::<_, ModelRow>(
+        "SELECT key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at
          FROM models ORDER BY name",
     )
     .fetch_all(pool)
@@ -341,26 +358,80 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<ModelInfo>> {
 }
 
 pub async fn list_removed(pool: &SqlitePool) -> Result<Vec<RemovedModel>> {
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT key, id, name, aliases, deleted_at FROM removed_models ORDER BY deleted_at DESC, name",
+    let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT key, id, hugging_face_id, name, aliases, deleted_at
+         FROM removed_models ORDER BY deleted_at DESC, name",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(key, id, name, aliases, deleted_at)| RemovedModel {
-            key,
-            id,
-            name,
-            aliases: serde_json::from_str(&aliases).unwrap_or_default(),
-            deleted_at,
-        })
+        .map(
+            |(key, id, hugging_face_id, name, aliases, deleted_at)| RemovedModel {
+                key,
+                id,
+                hugging_face_id,
+                name,
+                aliases: serde_json::from_str(&aliases).unwrap_or_default(),
+                deleted_at,
+            },
+        )
         .collect())
+}
+
+/// Ensures an identifier does not collide with another catalog model.
+async fn ensure_identifier_available(
+    pool: &SqlitePool,
+    own_key: &str,
+    identifier: &str,
+    field: &str,
+) -> Result<()> {
+    let other: Option<String> = sqlx::query_scalar(
+        "SELECT key FROM models
+         WHERE key != ? AND (key = ? OR name = ? OR id = ? OR hugging_face_id = ?)
+         LIMIT 1",
+    )
+    .bind(own_key)
+    .bind(identifier)
+    .bind(identifier)
+    .bind(identifier)
+    .bind(identifier)
+    .fetch_optional(pool)
+    .await?;
+    let alias_owner: Option<String> = sqlx::query_scalar(
+        "SELECT model_key FROM model_aliases WHERE model_key != ? AND alias = ? LIMIT 1",
+    )
+    .bind(own_key)
+    .bind(identifier)
+    .fetch_optional(pool)
+    .await?;
+    if other.is_some() || alias_owner.is_some() {
+        bail!("{field} \"{identifier}\" is already used by another model");
+    }
+    Ok(())
+}
+
+async fn ensure_identifiers_available(
+    pool: &SqlitePool,
+    own_key: &str,
+    id: &str,
+    aliases: &[String],
+) -> Result<()> {
+    ensure_identifier_available(pool, own_key, id, "id").await?;
+    for alias in aliases {
+        ensure_identifier_available(pool, own_key, alias, "alias").await?;
+    }
+    Ok(())
 }
 
 pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Result<ModelInfo> {
     validate_input(&input)?;
     let key = format!("model-{}", crate::auth::random_token());
+    let id = input
+        .id
+        .clone()
+        .unwrap_or_else(|| input.hugging_face_id.clone());
+    ensure_identifiers_available(pool, &key, &id, &input.aliases).await?;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM models")
         .fetch_one(pool)
         .await?;
@@ -381,11 +452,12 @@ pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Re
     }
     sqlx::query(
         "INSERT INTO models
-         (key, id, name, is_default, generation_defaults, lora, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         (key, id, hugging_face_id, name, is_default, generation_defaults, lora, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&key)
-    .bind(&input.id)
+    .bind(&id)
+    .bind(&input.hugging_face_id)
     .bind(&input.name)
     .bind(if is_default { 1 } else { 0 })
     .bind(&generation_defaults)
@@ -432,9 +504,15 @@ pub async fn update(
     update: ModelUpdate,
 ) -> Result<Option<ModelInfo>> {
     update.validate()?;
-    if get(pool, key).await?.is_none() {
+    let Some(current) = get(pool, key).await? else {
         return Ok(None);
-    }
+    };
+    let next_id = update.id.clone().unwrap_or_else(|| current.id.clone());
+    let next_aliases = update
+        .aliases
+        .clone()
+        .unwrap_or_else(|| current.aliases.clone());
+    ensure_identifiers_available(pool, key, &next_id, &next_aliases).await?;
     let generation_defaults: Option<Option<String>> = match &update.generation_defaults {
         None => None,
         Some(None) => Some(None),
@@ -448,6 +526,13 @@ pub async fn update(
     };
 
     let mut transaction = pool.begin().await?;
+    if let Some(id) = &update.id {
+        sqlx::query("UPDATE models SET id = ? WHERE key = ?")
+            .bind(id)
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+    }
     if let Some(name) = &update.name {
         sqlx::query("UPDATE models SET name = ? WHERE key = ?")
             .bind(name)
@@ -517,13 +602,17 @@ pub async fn remove(
 
     let aliases = serde_json::to_string(&current.aliases)?;
     let mut transaction = pool.begin().await?;
-    sqlx::query("INSERT INTO removed_models (key, id, name, aliases) VALUES (?, ?, ?, ?)")
-        .bind(&current.key)
-        .bind(&current.id)
-        .bind(&current.name)
-        .bind(&aliases)
-        .execute(&mut *transaction)
-        .await?;
+    sqlx::query(
+        "INSERT INTO removed_models (key, id, hugging_face_id, name, aliases)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&current.key)
+    .bind(&current.id)
+    .bind(&current.hugging_face_id)
+    .bind(&current.name)
+    .bind(&aliases)
+    .execute(&mut *transaction)
+    .await?;
     sqlx::query("DELETE FROM model_aliases WHERE model_key = ?")
         .bind(key)
         .execute(&mut *transaction)
@@ -550,6 +639,7 @@ pub async fn remove(
     Ok(Some(RemovedModel {
         key: current.key,
         id: current.id,
+        hugging_face_id: current.hugging_face_id,
         name: current.name,
         aliases: current.aliases,
         deleted_at,
@@ -604,9 +694,10 @@ mod tests {
         Ok(pool)
     }
 
-    fn input(id: &str, name: &str, aliases: &[&str]) -> ModelInput {
+    fn input(hugging_face_id: &str, name: &str, aliases: &[&str]) -> ModelInput {
         ModelInput {
-            id: id.into(),
+            id: None,
+            hugging_face_id: hugging_face_id.into(),
             name: name.into(),
             aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
             generation_defaults: None,
@@ -617,15 +708,21 @@ mod tests {
     #[tokio::test]
     async fn resolves_default_and_rewrites_model() -> Result<()> {
         let pool = test_pool().await?;
-        sqlx::query("INSERT INTO models (key, id, name, is_default) VALUES ('model-1', 'org/model', 'Model', 1)")
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO models (key, id, hugging_face_id, name, is_default)
+             VALUES ('model-1', 'org/model', 'org/model', 'Model', 1)",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::query("INSERT INTO model_aliases (model_key, alias) VALUES ('model-1', 'alias')")
             .execute(&pool)
             .await?;
 
         let model = resolve(&pool, Some("alias")).await?;
         assert_eq!(model.key, "model-1");
+        assert_eq!(model.hugging_face_id, "org/model");
+        let info = get(&pool, "model-1").await?.unwrap();
+        assert_eq!(info.id, "org/model");
         assert_eq!(
             resolve_key(&pool, "Model").await?.as_deref(),
             Some("model-1")
@@ -637,6 +734,80 @@ mod tests {
         let rewritten = rewrite_model_body(br#"{"model":"alias","messages":[]}"#, &model.key)?;
         let value: serde_json::Value = serde_json::from_slice(&rewritten)?;
         assert_eq!(value["model"], "model-1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn defaults_openai_id_and_resolves_by_id_then_alias() -> Result<()> {
+        let pool = test_pool().await?;
+        let created = add(&pool, input("org/upstream", "Upstream", &["up"]), true).await?;
+        assert_eq!(created.id, "org/upstream");
+        assert_eq!(created.hugging_face_id, "org/upstream");
+
+        let mut custom = input("org/other", "Custom", &["other-alias"]);
+        custom.id = Some("custom-id".into());
+        let custom = add(&pool, custom, false).await?;
+        assert_eq!(custom.id, "custom-id");
+        assert_eq!(custom.hugging_face_id, "org/other");
+        assert_eq!(
+            resolve_key(&pool, "custom-id").await?.as_deref(),
+            Some(custom.key.as_str())
+        );
+        assert_eq!(
+            resolve_key(&pool, "other-alias").await?.as_deref(),
+            Some(custom.key.as_str())
+        );
+        // Legacy fallbacks still work.
+        assert_eq!(
+            resolve_key(&pool, "org/other").await?.as_deref(),
+            Some(custom.key.as_str())
+        );
+        assert_eq!(
+            resolve_key(&pool, &custom.key).await?.as_deref(),
+            Some(custom.key.as_str())
+        );
+
+        // Editing the OpenAI id keeps the upstream id stable.
+        let renamed = update(
+            &pool,
+            &custom.key,
+            ModelUpdate {
+                id: Some("renamed-id".into()),
+                ..ModelUpdate::default()
+            },
+        )
+        .await?
+        .unwrap();
+        assert_eq!(renamed.id, "renamed-id");
+        assert_eq!(renamed.hugging_face_id, "org/other");
+        assert!(resolve_key(&pool, "custom-id").await?.is_none());
+        assert_eq!(
+            resolve_key(&pool, "renamed-id").await?.as_deref(),
+            Some(custom.key.as_str())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_colliding_identifiers() -> Result<()> {
+        let pool = test_pool().await?;
+        let first = add(&pool, input("org/one", "One", &["one"]), true).await?;
+        let _second = add(&pool, input("org/two", "Two", &["two"]), false).await?;
+        let mut duplicate = input("org/three", "Three", &[]);
+        duplicate.id = Some("two".into());
+        assert!(add(&pool, duplicate, false).await.is_err());
+        assert!(
+            update(
+                &pool,
+                &first.key,
+                ModelUpdate {
+                    id: Some("two".into()),
+                    ..ModelUpdate::default()
+                },
+            )
+            .await
+            .is_err()
+        );
         Ok(())
     }
 
@@ -745,6 +916,7 @@ mod tests {
             &pool,
             &created.key,
             ModelUpdate {
+                id: Some("org/edited".into()),
                 name: Some("Edited".into()),
                 aliases: Some(vec!["edited".into()]),
                 generation_defaults: Some(Some(GenerationDefaults {
@@ -761,7 +933,8 @@ mod tests {
         )
         .await?
         .unwrap();
-        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.id, "org/edited");
+        assert_eq!(updated.hugging_face_id, created.hugging_face_id);
         assert_eq!(updated.name, "Edited");
         assert_eq!(updated.aliases, vec!["edited"]);
         assert_eq!(

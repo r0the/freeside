@@ -428,7 +428,11 @@ function renderStatusModels(models) {
     const row = makeElement("tr");
     const nameCell = makeElement("td");
     nameCell.append(makeElement("strong", "", modelName(model)));
-    if (model.id && model.id !== modelName(model)) nameCell.append(makeElement("small", "", model.id));
+    const identifiers = [
+      model.id ? `Model ID: ${model.id}` : "",
+      model.huggingFaceId && model.huggingFaceId !== model.id ? `Hugging Face ID: ${model.huggingFaceId}` : "",
+    ].filter(Boolean);
+    if (identifiers.length) nameCell.append(makeElement("small", "", identifiers.join(" · ")));
     row.append(nameCell);
     row.append(makeElement("td", "", modelKey(model)));
     row.append(makeElement("td", "", formatValue(model.state)));
@@ -772,7 +776,7 @@ function renderPresets() {
   select.replaceChildren(makeElement("option", "", "Choose a preset…"));
   select.firstChild.value = "";
   state.presets.forEach((preset, index) => {
-    const option = makeElement("option", "", preset.name || preset.id || `Preset ${index + 1}`);
+    const option = makeElement("option", "", preset.name || preset.huggingFaceId || `Preset ${index + 1}`);
     option.value = String(index);
     select.append(option);
   });
@@ -811,6 +815,7 @@ function renderCatalog() {
     identity.append(makeElement("h3", "", modelName(model)));
     identity.append(makeElement("p", "", `Key: ${key}`));
     if (model.id) identity.append(makeElement("p", "", `Model ID: ${model.id}`));
+    if (model.huggingFaceId) identity.append(makeElement("p", "", `Hugging Face ID: ${model.huggingFaceId}`));
     const availability = availabilityInfo(model.availability);
     const badges = makeElement("div", "model-badges");
     if (isDefaultModel(model)) addBadge(badges, "Default", "success");
@@ -863,6 +868,7 @@ function renderCatalog() {
       item.append(makeElement("h3", "", modelName(model)));
       const details = [`Key: ${modelKey(model)}`];
       if (model.id) details.push(`Model ID: ${model.id}`);
+      if (model.huggingFaceId) details.push(`Hugging Face ID: ${model.huggingFaceId}`);
       if (model.deletedAt) details.push(`Removed ${formatDate(model.deletedAt)}`);
       item.append(makeElement("p", "", details.join(" · ")));
       const deleteWeights = makeElement("button", "button button-small button-danger-soft", "Delete weights");
@@ -991,7 +997,7 @@ function numberOrNull(value) {
 
 function fillModelForm(preset) {
   if (!preset) return;
-  byId("model-id").value = preset.id || "";
+  byId("model-hugging-face-id").value = preset.huggingFaceId || "";
   byId("model-name").value = preset.name || "";
   byId("model-aliases").value = Array.isArray(preset.aliases) ? preset.aliases.join(", ") : "";
   const generation = preset.generationDefaults || {};
@@ -1009,7 +1015,8 @@ function fillEditModelForm(model) {
   const key = modelKey(model);
   byId("edit-model-key").value = key;
   byId("edit-model-key-display").textContent = key || "—";
-  byId("edit-model-id-display").textContent = model.id || "—";
+  byId("edit-model-hugging-face-id-display").textContent = model.huggingFaceId || "—";
+  byId("edit-model-id").value = model.id || "";
   byId("edit-model-name").value = modelName(model);
   byId("edit-model-aliases").value = Array.isArray(model.aliases) ? model.aliases.join(", ") : "";
   const generation = model.generationDefaults || {};
@@ -1316,10 +1323,12 @@ byId("model-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     const parameters = modelParametersFrom("model-");
+    const id = byId("model-id").value.trim();
     await request("/api/admin/models", {
       method: "POST",
       body: JSON.stringify({
-        id: byId("model-id").value,
+        huggingFaceId: byId("model-hugging-face-id").value.trim(),
+        id: id || undefined,
         name: byId("model-name").value,
         aliases: parseAliases(byId("model-aliases").value),
         generationDefaults: parameters.generationDefaults,
@@ -1344,6 +1353,7 @@ byId("model-edit-form").addEventListener("submit", async (event) => {
     await request(`/api/admin/models/${encodeURIComponent(key)}`, {
       method: "PATCH",
       body: JSON.stringify({
+        id: byId("edit-model-id").value.trim(),
         name: byId("edit-model-name").value,
         aliases: parseAliases(byId("edit-model-aliases").value),
         generationDefaults: parameters.generationDefaults,

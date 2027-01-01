@@ -300,7 +300,7 @@ impl SplashManager {
         if active {
             bail!("A download is already in progress");
         }
-        if crate::dependencies::model_available(&model.id) {
+        if crate::dependencies::model_available(&model.hugging_face_id) {
             bail!("Model is already available locally");
         }
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -313,7 +313,7 @@ impl SplashManager {
                 cancel: Some(cancel_tx),
             },
         );
-        let availability = availability_json(&status, &model.key, &model.id);
+        let availability = availability_json(&status, &model.key, &model.hugging_face_id);
         drop(status);
         let manager = self.clone();
         let model_for_task = model.clone();
@@ -343,7 +343,7 @@ impl SplashManager {
         command
             .arg("serve")
             .arg("--model")
-            .arg(&model.id)
+            .arg(&model.hugging_face_id)
             .arg("--port")
             .arg(prep_port.to_string())
             .arg("--host")
@@ -523,7 +523,7 @@ impl SplashManager {
         Ok(json!({
             "object": "proxy.switch",
             "model": model.name,
-            "upstreamModel": model.id,
+            "upstreamModel": model.hugging_face_id,
             "phase": phase,
         }))
     }
@@ -534,7 +534,7 @@ impl SplashManager {
             return download.stage == "available";
         }
         drop(status);
-        crate::dependencies::model_available(&model.id)
+        crate::dependencies::model_available(&model.hugging_face_id)
     }
 
     pub async fn lora_availability(&self, model: &Model) -> Result<Value> {
@@ -797,7 +797,7 @@ impl SplashManager {
             .arg("serve")
             .arg("--offline")
             .arg("--model")
-            .arg(&model.id)
+            .arg(&model.hugging_face_id)
             .arg("--port")
             .arg(self.config.port.to_string())
             .arg("--served-model-name")
@@ -856,7 +856,7 @@ impl SplashManager {
                 self.stats.record_model_start(json!({
                     "model": model.name,
                     "modelKey": model.key,
-                    "upstreamModel": model.id,
+                    "upstreamModel": model.hugging_face_id,
                     "startedAt": started_at,
                     "readyAt": ready_at,
                     "durationMs": duration_ms,
@@ -888,7 +888,7 @@ impl SplashManager {
         self.stats.record_model_start(json!({
             "model": model.name,
             "modelKey": model.key,
-            "upstreamModel": model.id,
+            "upstreamModel": model.hugging_face_id,
             "startedAt": now_iso(),
             "readyAt": null,
             "durationMs": duration_ms,
@@ -1016,7 +1016,8 @@ impl SplashManager {
                     json!({
                         "name": model.name,
                         "id": model.id,
-                        "upstreamId": model.id,
+                        "huggingFaceId": model.hugging_face_id,
+                        "upstreamId": model.hugging_face_id,
                         "modelKey": model.key,
                         "aliases": model.aliases,
                         "lora": model.lora.as_ref().map(|lora| lora.id.clone()),
@@ -1026,7 +1027,7 @@ impl SplashManager {
                         "configured": true,
                         "state": state,
                         "lastError": last_error,
-                        "availability": availability_json(&status, &model.key, &model.id)
+                        "availability": availability_json(&status, &model.key, &model.hugging_face_id)
                     })
                 })
                 .collect();

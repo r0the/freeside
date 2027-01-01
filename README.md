@@ -6,12 +6,32 @@ chat endpoint, and administration APIs for users, API keys, and models.
 
 The web GUI includes live status, per-model and time-range statistics, Splash
 logs, dependency information, chat, user/API-key administration, and full model
-catalog management (add from presets and edit via dialogs, including name,
-aliases, generation defaults, LoRA settings, and default selection; model ID is
-fixed after creation; plus
+catalog management (add from presets and edit via dialogs, including OpenAI
+model ID, name, aliases, generation defaults, LoRA settings, and default
+selection; the Hugging Face ID is fixed after creation; plus
 download and cancel, model switch, LoRA download, tombstone removal, and
 confirmed deletion of weights of removed models). Generation defaults and LoRA
 settings are stored with each model and applied to chat requests.
+
+## Model identifiers
+
+Each catalog model carries several identifiers:
+
+- `key`: internal, stable identifier (`model-<random>`), used in administration
+  routes and as the Splash served-model name. Never changes.
+- `huggingFaceId`: upstream model repository id (for example
+  `org/model-GGUF:quant`), passed to `splash serve --model` and used for the
+  local Hugging Face cache. Immutable after creation.
+- `id`: OpenAI-compatible model identifier. Editable; defaults to the
+  Hugging Face ID when not set. Unique within the catalog. Returned as `id` by
+  `GET /v1/models`.
+- `name`: display name, unique within the catalog.
+- `aliases`: additional request names (unique across all models).
+
+Requests resolve `model` in this order: OpenAI `id`, then `aliases`, then the
+legacy fallbacks `key`, `name`, and `huggingFaceId`. Requests without `model`
+use the default model. The upstream request body always carries the internal
+`key`.
 
 ## Local setup
 
