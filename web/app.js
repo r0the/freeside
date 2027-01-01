@@ -1865,5 +1865,15 @@ byId("log-auto-scroll").addEventListener("change", () => {
   }
 });
 
+async function loadVersion() {
+  try {
+    const data = await request("/api/version");
+    byId("app-version").textContent = data?.version ? `v${data.version}` : "Version unavailable";
+  } catch {
+    byId("app-version").textContent = "Version unavailable";
+  }
+}
+
 renderMessages();
+void loadVersion();
 request("/api/auth/me").then(showApp).catch(showLogin);

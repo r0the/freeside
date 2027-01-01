@@ -234,9 +234,14 @@ struct CreateApiKeyRequest {
     roles: Vec<String>,
 }
 
+async fn app_version() -> Json<Value> {
+    Json(json!({"version": env!("CARGO_PKG_VERSION")}))
+}
+
 pub fn router(pool: SqlitePool, splash: Arc<SplashManager>) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/api/version", get(app_version))
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))
@@ -1165,6 +1170,12 @@ fn validate_password(value: &str) -> Result<(), ApiError> {
 mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn app_version_returns_package_version() {
+        let response = app_version().await;
+        assert_eq!(response.0["version"], env!("CARGO_PKG_VERSION"));
+    }
 
     #[tokio::test]
     async fn router_builds_with_all_routes() {

@@ -118,6 +118,7 @@ hashed with Argon2; API keys and session tokens are stored only as hashes.
 - `GET /api/admin/models/{key}/lora`, `POST /api/admin/models/{key}/lora/download`
 - `DELETE /api/admin/models/{key}/weights`
 - `GET /health`
+- `GET /api/version` (public package version for the web client)
 
 ## Development
 
