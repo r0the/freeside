@@ -153,21 +153,23 @@ impl Stats {
             .iter()
             .filter(|record| record.finished_ms >= self.process_started_ms)
             .collect();
-        let from_ms = range_start_ms(range);
-        let overall_records: Vec<&StatRecord> = records
-            .iter()
-            .filter(|record| from_ms.is_none_or(|from| record.finished_ms >= from))
-            .collect();
+        let (overall_range, from_ms, overall_records): (&str, Option<i64>, Vec<&StatRecord>) =
+            if range == "session" {
+                ("session", None, session_records.iter().copied().collect())
+            } else {
+                let from_ms = range_start_ms(range);
+                let filtered = records
+                    .iter()
+                    .filter(|record| from_ms.is_none_or(|from| record.finished_ms >= from))
+                    .collect();
+                (range, from_ms, filtered)
+            };
         let session = summary_json(
             "session",
             None,
             &session_records.iter().copied().collect::<Vec<_>>(),
         );
-        let overall = summary_json(
-            range,
-            from_ms,
-            &overall_records.iter().copied().collect::<Vec<_>>(),
-        );
+        let overall = summary_json(overall_range, from_ms, &overall_records);
         let last_generation = self
             .last_generation
             .lock()

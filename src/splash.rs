@@ -284,6 +284,11 @@ impl SplashManager {
             })
     }
 
+    pub fn model_availability(&self, model_key: &str, model_id: &str) -> Value {
+        let status = lock(&self.status);
+        availability_json(&status, model_key, model_id)
+    }
+
     pub async fn start_download(self: &Arc<Self>, model: Model) -> Result<Value> {
         let mut status = lock(&self.status);
         let active = status.downloads.values().any(|download| {

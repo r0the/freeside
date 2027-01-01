@@ -135,6 +135,7 @@ struct ModelView {
     generation_defaults: Option<catalog::GenerationDefaults>,
     lora: Option<catalog::Lora>,
     created_at: Option<String>,
+    availability: Option<serde_json::Value>,
 }
 
 impl ModelView {
@@ -148,7 +149,13 @@ impl ModelView {
             generation_defaults: info.generation_defaults,
             lora: info.lora,
             created_at: info.created_at,
+            availability: None,
         }
+    }
+
+    fn with_availability(mut self, availability: serde_json::Value) -> Self {
+        self.availability = Some(availability);
+        self
     }
 }
 
@@ -680,6 +687,7 @@ async fn set_default_model(
 
 async fn admin_catalog(
     State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_role(&pool, &headers, Role::Admin).await?;
@@ -689,7 +697,13 @@ async fn admin_catalog(
         .iter()
         .find(|model| model.is_default)
         .map(|model| model.name.clone());
-    let models: Vec<ModelView> = models.into_iter().map(ModelView::from_info).collect();
+    let models: Vec<ModelView> = models
+        .into_iter()
+        .map(|model| {
+            let availability = manager.model_availability(&model.key, &model.id);
+            ModelView::from_info(model).with_availability(availability)
+        })
+        .collect();
     Ok(Json(json!({
         "object": "model.catalog",
         "defaultModel": default_model,
