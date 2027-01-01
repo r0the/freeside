@@ -12,6 +12,7 @@ argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.22"
 bytes = "1"
 axum = { version = "0.8", features = ["http1", "json", "query", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
 libc = "0.2"
 rand = "0.8"

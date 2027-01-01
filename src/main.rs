@@ -2,7 +2,9 @@ mod api;
 mod auth;
 mod catalog;
 mod db;
+mod dependencies;
 mod splash;
+mod stats;
 mod tunnel;
 
 use std::env;
@@ -24,7 +26,12 @@ async fn main() -> Result<()> {
     db::init(&pool).await?;
     db::ensure_bootstrap_admin(&pool).await?;
     catalog::ensure_default_from_env(&pool).await?;
-    let splash = Arc::new(splash::SplashManager::new(splash::SplashConfig::from_env()?));
+    let stats = Arc::new(stats::Stats::load(pool.clone()).await);
+    let splash = Arc::new(splash::SplashManager::new(
+        pool.clone(),
+        splash::SplashConfig::from_env()?,
+        stats,
+    ));
     let splash_shutdown = splash.clone();
 
     let app = api::router(pool, splash).fallback_service(ServeDir::new("web"));

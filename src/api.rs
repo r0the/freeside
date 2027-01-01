@@ -3,7 +3,7 @@ use std::{str::FromStr, sync::Arc};
 use axum::{
     Extension, Json, Router,
     body::to_bytes,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header::SET_COOKIE},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -160,6 +160,18 @@ struct CreateModelRequest {
 }
 
 #[derive(Deserialize)]
+struct StatusQuery {
+    format: Option<String>,
+    range: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct LoginRequest {
     username: String,
     password: String,
@@ -197,6 +209,10 @@ pub fn router(pool: SqlitePool, splash: Arc<SplashManager>) -> Router {
         )
         .route("/api/admin/api-keys/{id}", delete(delete_api_key))
         .route("/v1/models", get(public_models))
+        .route("/status", get(status_snapshot))
+        .route("/v1/proxy/stats", get(proxy_stats))
+        .route("/v1/proxy/log", get(proxy_log))
+        .route("/v1/proxy/deps", get(proxy_deps))
         .route("/api/admin/models", get(list_models).post(create_model))
         .route("/api/admin/models/{key}/default", put(set_default_model))
         .route("/v1/chat/completions", post(chat_completions))
@@ -465,6 +481,62 @@ async fn delete_api_key(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn normalize_stats_range(value: Option<&str>) -> String {
+    match value {
+        Some("day") => "day".to_string(),
+        Some("week") => "week".to_string(),
+        Some("month") => "month".to_string(),
+        Some("session") => "session".to_string(),
+        _ => "all".to_string(),
+    }
+}
+
+async fn status_snapshot(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    headers: HeaderMap,
+    Query(query): Query<StatusQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Chat).await?;
+    let _ = query.format;
+    let range = normalize_stats_range(query.range.as_deref());
+    Ok(Json(manager.status_snapshot(&range).await))
+}
+
+async fn proxy_stats(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    headers: HeaderMap,
+    Query(query): Query<StatusQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Chat).await?;
+    let range = normalize_stats_range(query.range.as_deref());
+    Ok(Json(manager.stats_snapshot(&range)))
+}
+
+async fn proxy_log(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    headers: HeaderMap,
+    Query(query): Query<LogQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Chat).await?;
+    let after = query.after.unwrap_or(0);
+    let limit = query.limit.unwrap_or(5000).clamp(1, 20_000);
+    Ok(Json(manager.log_page(after, limit)))
+}
+
+async fn proxy_deps(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Chat).await?;
+    Ok(Json(
+        crate::dependencies::report(&pool, manager.splash_command()).await,
+    ))
+}
+
 async fn public_models(
     State(pool): State<SqlitePool>,
     headers: HeaderMap,
@@ -567,11 +639,16 @@ async fn chat(
     pool: SqlitePool,
     manager: Arc<SplashManager>,
 ) -> Result<Response, ApiError> {
+    let path = request.uri().path().to_string();
     let body = to_bytes(request.into_body(), 16 * 1024 * 1024)
         .await
         .map_err(|_| ApiError::BadRequest("Invalid or oversized request body".to_string()))?;
     let value: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| ApiError::BadRequest("Request body must be JSON".to_string()))?;
+    let streaming = value
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let requested = value.get("model").and_then(serde_json::Value::as_str);
     let model = catalog::resolve(&pool, requested)
         .await
@@ -579,7 +656,7 @@ async fn chat(
     let body = catalog::rewrite_model_body(&body, &model.key)
         .map_err(|_| ApiError::BadRequest("Could not rewrite request body".to_string()))?;
     manager
-        .forward(model, body)
+        .forward_request(model, body, path, streaming)
         .await
         .map_err(|_| ApiError::BadGateway)
 }

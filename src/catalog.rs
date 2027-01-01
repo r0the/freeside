@@ -8,6 +8,7 @@ use sqlx::SqlitePool;
 pub struct Model {
     pub key: String,
     pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -237,14 +238,14 @@ pub async fn resolve(pool: &SqlitePool, requested: Option<&str>) -> Result<Model
     let Some(key) = key else {
         bail!("Model not found");
     };
-    let id: Option<String> = sqlx::query_scalar("SELECT id FROM models WHERE key = ?")
+    let row: Option<(String, String)> = sqlx::query_as("SELECT id, name FROM models WHERE key = ?")
         .bind(&key)
         .fetch_optional(pool)
         .await?;
-    let Some(id) = id else {
+    let Some((id, name)) = row else {
         bail!("Model not found");
     };
-    Ok(Model { key, id })
+    Ok(Model { key, id, name })
 }
 
 pub async fn get(pool: &SqlitePool, key: &str) -> Result<Option<ModelInfo>> {

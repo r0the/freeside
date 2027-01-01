@@ -54,6 +54,21 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
             aliases TEXT NOT NULL DEFAULT '[]',
             deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
+        "CREATE TABLE IF NOT EXISTS request_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            finished_ms INTEGER NOT NULL,
+            model_key TEXT,
+            model TEXT NOT NULL,
+            duration_ms REAL NOT NULL,
+            outcome TEXT NOT NULL,
+            tokens_in REAL,
+            tokens_out REAL,
+            ttft_ms REAL,
+            prefill_tok_per_sec REAL,
+            decode_tok_per_sec REAL
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_request_stats_finished_ms
+         ON request_stats (finished_ms)",
     ] {
         sqlx::query(statement).execute(pool).await?;
     }
@@ -137,11 +152,11 @@ mod tests {
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table'
-               AND name IN ('users', 'user_roles', 'api_keys', 'api_key_roles', 'sessions', 'models', 'model_aliases', 'removed_models')",
+               AND name IN ('users', 'user_roles', 'api_keys', 'api_key_roles', 'sessions', 'models', 'model_aliases', 'removed_models', 'request_stats')",
         )
         .fetch_one(&pool)
         .await?;
-        assert_eq!(tables, 8);
+        assert_eq!(tables, 9);
         let columns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('models')
              WHERE name IN ('generation_defaults', 'lora', 'created_at')",

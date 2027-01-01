@@ -1,10 +1,11 @@
 use std::{
+    collections::{BTreeMap, VecDeque},
     env,
     pin::Pin,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
@@ -15,13 +16,21 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::Stream;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::{Mutex, OwnedMutexGuard},
-    time::{Instant, sleep, timeout},
+    time::{Instant as TokioInstant, sleep, timeout},
 };
 
-use crate::catalog::Model;
+use crate::{
+    catalog::{self, Model},
+    stats::{StatRecord, Stats, now_iso},
+};
+
+const LOG_LIMIT: usize = 20_000;
 
 pub struct SplashConfig {
     pub command: String,
@@ -56,7 +65,11 @@ impl SplashConfig {
 pub struct SplashManager {
     config: SplashConfig,
     client: reqwest::Client,
+    pool: SqlitePool,
     inner: Arc<Mutex<Inner>>,
+    status: Arc<StdMutex<RuntimeStatus>>,
+    logs: Arc<StdMutex<LogBuffer>>,
+    stats: Arc<Stats>,
 }
 
 struct Inner {
@@ -64,29 +77,205 @@ struct Inner {
     current_model: Option<String>,
 }
 
+struct RuntimeStatus {
+    phase: String,
+    error: Option<String>,
+    started: Instant,
+    proxy_started_at: String,
+    ready_at: Option<String>,
+    current_model: Option<Model>,
+    last_model: Option<Model>,
+    last_switch_ms: Option<u64>,
+    pid: Option<u32>,
+    active: BTreeMap<u64, ActiveRequest>,
+    next_request_id: u64,
+    memory_samples: VecDeque<Value>,
+    upstream: Option<Value>,
+}
+
+struct ActiveRequest {
+    id: u64,
+    path: String,
+    model_key: String,
+    model_name: String,
+    started_at: String,
+    started: Instant,
+    acquired: bool,
+    streaming: bool,
+}
+
+struct LogLine {
+    seq: u64,
+    ts: String,
+    line: String,
+}
+
+struct LogBuffer {
+    instance_id: u64,
+    seq: u64,
+    lines: VecDeque<LogLine>,
+    truncated: bool,
+    dropped_lines: u64,
+}
+
+impl LogBuffer {
+    fn new() -> Self {
+        Self {
+            instance_id: 0,
+            seq: 0,
+            lines: VecDeque::new(),
+            truncated: false,
+            dropped_lines: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.instance_id = self.instance_id.wrapping_add(1).max(1);
+        self.seq = 0;
+        self.lines.clear();
+        self.truncated = false;
+        self.dropped_lines = 0;
+    }
+
+    fn push(&mut self, line: String) {
+        self.seq += 1;
+        self.lines.push_back(LogLine {
+            seq: self.seq,
+            ts: now_iso(),
+            line,
+        });
+        while self.lines.len() > LOG_LIMIT {
+            self.lines.pop_front();
+            self.dropped_lines += 1;
+            self.truncated = true;
+        }
+    }
+
+    fn metadata(&self) -> Value {
+        json!({
+            "instanceId": self.instance_id,
+            "seq": self.seq,
+            "total": self.lines.len(),
+            "truncated": self.truncated,
+            "droppedLines": self.dropped_lines,
+        })
+    }
+
+    fn page(&self, after: u64, limit: usize) -> Value {
+        let limit = limit.clamp(1, 20_000);
+        let mut lines = Vec::new();
+        for entry in &self.lines {
+            if entry.seq <= after {
+                continue;
+            }
+            lines.push(json!({
+                "seq": entry.seq,
+                "ts": entry.ts,
+                "line": entry.line,
+            }));
+            if lines.len() >= limit {
+                break;
+            }
+        }
+        let next_after = lines
+            .last()
+            .and_then(|value| value.get("seq"))
+            .and_then(Value::as_u64)
+            .unwrap_or(after);
+        let has_more = if next_after < self.seq { true } else { false };
+        json!({
+            "instanceId": self.instance_id,
+            "seq": self.seq,
+            "total": self.lines.len(),
+            "truncated": self.truncated,
+            "droppedLines": self.dropped_lines,
+            "after": after,
+            "nextAfter": next_after,
+            "hasMore": has_more,
+            "lines": lines,
+        })
+    }
+}
+
 impl SplashManager {
-    pub fn new(config: SplashConfig) -> Self {
+    pub fn new(pool: SqlitePool, config: SplashConfig, stats: Arc<Stats>) -> Self {
         Self {
             config,
             client: reqwest::Client::new(),
+            pool,
             inner: Arc::new(Mutex::new(Inner {
                 child: None,
                 current_model: None,
             })),
+            status: Arc::new(StdMutex::new(RuntimeStatus {
+                phase: "stopped".to_string(),
+                error: None,
+                started: Instant::now(),
+                proxy_started_at: now_iso(),
+                ready_at: None,
+                current_model: None,
+                last_model: None,
+                last_switch_ms: None,
+                pid: None,
+                active: BTreeMap::new(),
+                next_request_id: 0,
+                memory_samples: VecDeque::new(),
+                upstream: None,
+            })),
+            logs: Arc::new(StdMutex::new(LogBuffer::new())),
+            stats,
         }
     }
 
     pub async fn shutdown(&self) {
+        {
+            let mut status = lock(&self.status);
+            if status.current_model.is_some() || status.phase == "ready" {
+                status.phase = "stopping".to_string();
+            }
+        }
         let mut inner = self.inner.lock().await;
-        if let Err(error) = stop_current(&mut inner, &self.config).await {
+        if let Err(error) = stop_child(&mut inner, &self.config).await {
             eprintln!("Failed to stop Splash: {error:#}");
         }
+        let mut status = lock(&self.status);
+        status.phase = "stopped".to_string();
+        status.current_model = None;
+        status.ready_at = None;
+        status.pid = None;
     }
 
-    pub async fn forward(self: &Arc<Self>, model: Model, body: Vec<u8>) -> Result<Response> {
+    pub fn splash_command(&self) -> &str {
+        &self.config.command
+    }
+
+    pub async fn forward_request(
+        self: &Arc<Self>,
+        model: Model,
+        body: Vec<u8>,
+        path: String,
+        streaming: bool,
+    ) -> Result<Response> {
+        let (request_id, request_started) = self.begin_request(&model, path, streaming);
         let mut guard = self.inner.clone().lock_owned().await;
+        self.mark_acquired(request_id);
+
         if guard.current_model.as_deref() != Some(model.key.as_str()) {
-            start_model(&mut guard, &self.config, &self.client, &model).await?;
+            if let Err(error) = self.start_model(&mut guard, &model).await {
+                let duration_ms = self.request_duration_ms(request_id);
+                self.finish_request(
+                    request_id,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    Some("failed".to_string()),
+                    None,
+                    duration_ms,
+                    None,
+                    None,
+                    None,
+                );
+                drop(guard);
+                return Err(error);
+            }
         }
 
         let response = self
@@ -99,75 +288,538 @@ impl SplashManager {
             .header(CONTENT_TYPE, "application/json")
             .body(body)
             .send()
-            .await?;
-        let status = StatusCode::from_u16(response.status().as_u16())?;
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let duration_ms = self.request_duration_ms(request_id);
+                self.finish_request(
+                    request_id,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    Some("failed".to_string()),
+                    None,
+                    duration_ms,
+                    None,
+                    None,
+                    None,
+                );
+                drop(guard);
+                return Err(error.into());
+            }
+        };
+        let status_code = StatusCode::from_u16(response.status().as_u16())?;
         let content_type = response.headers().get(CONTENT_TYPE).cloned();
+        let response_streaming = streaming
+            || content_type
+                .as_ref()
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("text/event-stream"));
         let stream: UpstreamStream = Box::pin(response.bytes_stream());
+        let observer = RequestObserver {
+            manager: self.clone(),
+            request_id,
+            status_code,
+            started: request_started,
+            streaming: response_streaming,
+            first_byte_at: None,
+            finished: false,
+            sse_buffer: Vec::new(),
+            json_buffer: Vec::new(),
+            usage: None,
+        };
         let leased = LeaseStream {
             stream,
             _guard: guard,
+            observer: Some(observer),
         };
         let mut result = Response::new(Body::from_stream(leased));
-        *result.status_mut() = status;
+        *result.status_mut() = status_code;
         if let Some(value) = content_type {
             result.headers_mut().insert(CONTENT_TYPE, value);
         }
         Ok(result)
     }
-}
 
-async fn start_model(
-    inner: &mut Inner,
-    config: &SplashConfig,
-    client: &reqwest::Client,
-    model: &Model,
-) -> Result<()> {
-    stop_current(inner, config).await?;
-    if tokio::net::TcpStream::connect(("127.0.0.1", config.port))
-        .await
-        .is_ok()
-    {
-        bail!("Splash port {} is already in use", config.port);
+    fn begin_request(&self, model: &Model, path: String, streaming: bool) -> (u64, Instant) {
+        let mut status = lock(&self.status);
+        status.next_request_id += 1;
+        let id = status.next_request_id;
+        let started = Instant::now();
+        status.active.insert(
+            id,
+            ActiveRequest {
+                id,
+                path,
+                model_key: model.key.clone(),
+                model_name: model.name.clone(),
+                started_at: now_iso(),
+                started,
+                acquired: false,
+                streaming,
+            },
+        );
+        (id, started)
     }
-    let mut command = Command::new(&config.command);
-    command
-        .arg("serve")
-        .arg("--offline")
-        .arg("--model")
-        .arg(&model.id)
-        .arg("--port")
-        .arg(config.port.to_string())
-        .arg("--served-model-name")
-        .arg(&model.key)
-        .env("SPLASH_API_KEY", &config.api_key)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
+
+    fn mark_acquired(&self, id: u64) {
+        let mut status = lock(&self.status);
+        if let Some(request) = status.active.get_mut(&id) {
+            request.acquired = true;
+        }
+    }
+
+    fn request_duration_ms(&self, id: u64) -> f64 {
+        let status = lock(&self.status);
+        status
+            .active
+            .get(&id)
+            .map(|request| request.started.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_request(
+        &self,
+        id: u64,
+        status_code: u16,
+        forced_outcome: Option<String>,
+        usage: Option<(Option<f64>, Option<f64>)>,
+        duration_ms: f64,
+        ttft_ms: Option<f64>,
+        prefill_tok_per_sec: Option<f64>,
+        decode_tok_per_sec: Option<f64>,
+    ) {
+        let request = {
+            let mut status = lock(&self.status);
+            status.active.remove(&id)
+        };
+        let Some(request) = request else {
+            return;
+        };
+        let outcome = forced_outcome.unwrap_or_else(|| {
+            if (200..300).contains(&status_code) {
+                "ok".to_string()
             } else {
-                Err(std::io::Error::last_os_error())
+                "failed".to_string()
             }
+        });
+        let (tokens_in, tokens_out) = usage.unwrap_or((None, None));
+        self.stats.record(StatRecord {
+            finished_ms: chrono::Utc::now().timestamp_millis(),
+            model_key: Some(request.model_key),
+            model: request.model_name,
+            duration_ms,
+            outcome,
+            tokens_in,
+            tokens_out,
+            ttft_ms,
+            prefill_tok_per_sec,
+            decode_tok_per_sec,
         });
     }
 
-    let mut child = command.spawn()?;
-    match wait_ready(&mut child, config, client).await {
-        Ok(()) => {
-            inner.child = Some(child);
-            inner.current_model = Some(model.key.clone());
-            Ok(())
+    async fn start_model(&self, inner: &mut Inner, model: &Model) -> Result<()> {
+        let previous = {
+            let mut status = lock(&self.status);
+            status.phase = "stopping".to_string();
+            status.current_model.take()
+        };
+        stop_child(inner, &self.config).await?;
+        {
+            let mut status = lock(&self.status);
+            status.phase = "starting".to_string();
+            status.error = None;
+            status.ready_at = None;
+            status.pid = None;
+            if let Some(previous) = previous
+                && previous.key != model.key
+            {
+                status.last_model = Some(previous);
+            }
+            lock(&self.logs).reset();
         }
-        Err(error) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(error)
+
+        if tokio::net::TcpStream::connect(("127.0.0.1", self.config.port))
+            .await
+            .is_ok()
+        {
+            let message = format!("Splash port {} is already in use", self.config.port);
+            self.mark_start_failure(&message, model, Instant::now());
+            bail!(message);
+        }
+
+        let started_instant = Instant::now();
+        let started_at = now_iso();
+        let mut command = Command::new(&self.config.command);
+        command
+            .arg("serve")
+            .arg("--offline")
+            .arg("--model")
+            .arg(&model.id)
+            .arg("--port")
+            .arg(self.config.port.to_string())
+            .arg("--served-model-name")
+            .arg(&model.key)
+            .env("SPLASH_API_KEY", &self.config.api_key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let message = format!("Failed to start Splash: {error}");
+                self.mark_start_failure(&message, model, started_instant);
+                return Err(error.into());
+            }
+        };
+        if let Some(stdout) = child.stdout.take() {
+            spawn_log_reader(stdout, self.logs.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_log_reader(stderr, self.logs.clone());
+        }
+
+        match wait_ready(&mut child, &self.config, &self.client).await {
+            Ok(()) => {
+                let ready_at = now_iso();
+                let duration_ms = started_instant.elapsed().as_millis() as u64;
+                let pid = child.id();
+                inner.child = Some(child);
+                inner.current_model = Some(model.key.clone());
+                {
+                    let mut status = lock(&self.status);
+                    status.phase = "ready".to_string();
+                    status.ready_at = Some(ready_at.clone());
+                    status.current_model = Some(model.clone());
+                    status.pid = pid;
+                    if status.last_model.is_some() {
+                        status.last_switch_ms = Some(duration_ms);
+                    }
+                }
+                self.stats.record_model_start(json!({
+                    "model": model.name,
+                    "modelKey": model.key,
+                    "upstreamModel": model.id,
+                    "startedAt": started_at,
+                    "readyAt": ready_at,
+                    "durationMs": duration_ms,
+                    "outcome": "ready",
+                    "error": null,
+                }));
+                Ok(())
+            }
+            Err(error) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let message = format!("{error:#}");
+                self.mark_start_failure(&message, model, started_instant);
+                Err(error)
+            }
         }
     }
+
+    fn mark_start_failure(&self, message: &str, model: &Model, started: Instant) {
+        let duration_ms = started.elapsed().as_millis() as u64;
+        {
+            let mut status = lock(&self.status);
+            status.phase = "failed".to_string();
+            status.error = Some(message.to_string());
+            status.current_model = None;
+            status.ready_at = None;
+            status.pid = None;
+        }
+        self.stats.record_model_start(json!({
+            "model": model.name,
+            "modelKey": model.key,
+            "upstreamModel": model.id,
+            "startedAt": now_iso(),
+            "readyAt": null,
+            "durationMs": duration_ms,
+            "outcome": "failed",
+            "error": message,
+        }));
+    }
+
+    pub async fn status_snapshot(&self, range: &str) -> Value {
+        let ready = {
+            let status = lock(&self.status);
+            status.phase == "ready"
+        };
+        let upstream = if ready {
+            self.fetch_upstream_status().await
+        } else {
+            None
+        };
+        let stats_value = self.stats.snapshot(range);
+        let models_info = catalog::list(&self.pool).await.unwrap_or_default();
+        let dependencies = crate::dependencies::report(&self.pool, &self.config.command).await;
+        let log_metadata = lock(&self.logs).metadata();
+        let now = Instant::now();
+
+        let (
+            phase,
+            current_name,
+            default_name,
+            active_json,
+            queued_json,
+            active_count,
+            queued_count,
+            models_json,
+            memory_samples,
+            last_model,
+            last_switch_ms,
+            pid,
+            error,
+        ) = {
+            let mut status = lock(&self.status);
+            if let Some(upstream_value) = &upstream {
+                status.upstream = Some(upstream_value.clone());
+                if let Some(sample) = memory_sample(upstream_value, &status) {
+                    status.memory_samples.push_back(sample);
+                    while status.memory_samples.len() > 600 {
+                        status.memory_samples.pop_front();
+                    }
+                }
+            } else {
+                status.upstream = None;
+            }
+            let phase = status.phase.clone();
+            let current_key = status.current_model.as_ref().map(|model| model.key.clone());
+            let current_name = status
+                .current_model
+                .as_ref()
+                .map(|model| model.name.clone());
+            let default_name = models_info
+                .iter()
+                .find(|model| model.is_default)
+                .map(|model| model.name.clone());
+            let active_json: Vec<Value> = status
+                .active
+                .values()
+                .filter(|request| request.acquired)
+                .map(|request| {
+                    let duration_ms = now.duration_since(request.started).as_secs_f64() * 1000.0;
+                    json!({
+                        "id": request.id,
+                        "path": request.path,
+                        "model": request.model_name,
+                        "modelKey": request.model_key,
+                        "startedAt": request.started_at,
+                        "durationMs": duration_ms.round(),
+                        "tokensIn": null,
+                        "cachedTokens": null,
+                        "streaming": request.streaming,
+                        "effort": null,
+                    })
+                })
+                .collect();
+            let active_count = active_json.len();
+            let mut groups: BTreeMap<String, (String, u64, Instant)> = BTreeMap::new();
+            for request in status.active.values().filter(|request| !request.acquired) {
+                let entry = groups
+                    .entry(request.model_key.clone())
+                    .or_insert_with(|| (request.model_name.clone(), 0, request.started));
+                entry.1 += 1;
+                if request.started < entry.2 {
+                    entry.2 = request.started;
+                }
+            }
+            let queued_count = groups.values().map(|(_, count, _)| *count).sum::<u64>();
+            let queued_json: Vec<Value> = groups
+                .into_iter()
+                .map(|(key, (name, count, oldest))| {
+                    json!({
+                        "model": name,
+                        "modelKey": key,
+                        "count": count,
+                        "oldestWaitMs": now.duration_since(oldest).as_millis() as u64,
+                    })
+                })
+                .collect();
+            let models_json: Vec<Value> = models_info
+                .iter()
+                .map(|model| {
+                    let is_current = current_key.as_deref() == Some(model.key.as_str());
+                    let state = if is_current {
+                        match phase.as_str() {
+                            "ready" => "ready",
+                            "starting" => "starting",
+                            "stopping" => "stopping",
+                            "failed" => "failed",
+                            _ => "not_loaded",
+                        }
+                    } else {
+                        "not_loaded"
+                    };
+                    let last_error = if is_current && phase == "failed" {
+                        status.error.clone()
+                    } else {
+                        None
+                    };
+                    json!({
+                        "name": model.name,
+                        "id": model.id,
+                        "upstreamId": model.id,
+                        "modelKey": model.key,
+                        "aliases": model.aliases,
+                        "lora": model.lora.as_ref().map(|lora| lora.id.clone()),
+                        "active": is_current && phase == "ready",
+                        "current": is_current,
+                        "default": model.is_default,
+                        "configured": true,
+                        "state": state,
+                        "lastError": last_error,
+                        "availability": {
+                            "state": "unknown",
+                            "localAvailable": false
+                        }
+                    })
+                })
+                .collect();
+            let memory_samples: Vec<Value> = status.memory_samples.iter().cloned().collect();
+            (
+                phase,
+                current_name,
+                default_name,
+                active_json,
+                queued_json,
+                active_count,
+                queued_count,
+                models_json,
+                memory_samples,
+                status.last_model.as_ref().map(|model| model.name.clone()),
+                status.last_switch_ms,
+                status.pid,
+                status.error.clone(),
+            )
+        };
+
+        let memory = json!({
+            "intervalMs": 3000,
+            "maxSamples": 600,
+            "samples": memory_samples,
+        });
+        let proxy = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "phase": phase,
+            "currentModel": current_name,
+            "defaultModel": default_name,
+            "lastModel": last_model,
+            "upstreamModel": None::<String>,
+            "listen": format!("127.0.0.1:{}", self.config.port),
+            "pid": pid,
+            "activeRequests": active_count,
+            "queuedRequests": queued_count,
+            "uptimeMs": lock(&self.status).started.elapsed().as_millis() as u64,
+            "proxyStartedAt": lock(&self.status).proxy_started_at.clone(),
+            "lastSwitchMs": last_switch_ms,
+            "pendingSwitch": null,
+            "shuttingDown": false,
+            "controlEnabled": true,
+            "error": error,
+            "loading": null,
+            "active": active_json,
+            "queued": queued_json,
+            "models": models_json,
+            "stats": stats_value,
+        });
+        json!({
+            "proxy": proxy,
+            "stats": stats_value,
+            "upstream": upstream,
+            "memory": memory,
+            "splashLog": log_metadata,
+            "dependencies": dependencies,
+        })
+    }
+
+    async fn fetch_upstream_status(&self) -> Option<Value> {
+        let url = format!("http://127.0.0.1:{}/status", self.config.port);
+        let response = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(1500))
+            .bearer_auth(&self.config.api_key)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = response.bytes().await.ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn stats_snapshot(&self, range: &str) -> Value {
+        self.stats.snapshot(range)
+    }
+
+    pub fn log_page(&self, after: u64, limit: usize) -> Value {
+        lock(&self.logs).page(after, limit)
+    }
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn memory_sample(upstream: &Value, status: &RuntimeStatus) -> Option<Value> {
+    let current = upstream
+        .pointer("/memory_actual/current_bytes")
+        .and_then(Value::as_f64);
+    let peak = upstream
+        .pointer("/memory_actual/peak_bytes")
+        .and_then(Value::as_f64);
+    let kv_active = upstream.pointer("/kv/active_bytes").and_then(Value::as_f64);
+    let kv_allocated = upstream
+        .pointer("/kv/allocated_bytes")
+        .and_then(Value::as_f64);
+    let physical = upstream
+        .pointer("/memory_plan/device/physical_memory_bytes")
+        .and_then(Value::as_f64);
+    // Splash may not expose memory fields; only publish real samples.
+    if current.is_none() && peak.is_none() && kv_active.is_none() {
+        return None;
+    }
+    Some(json!({
+        "ts": now_iso(),
+        "model": status.current_model.as_ref().map(|model| model.name.clone()),
+        "currentBytes": current,
+        "peakBytes": peak,
+        "kvActiveBytes": kv_active,
+        "kvAllocatedBytes": kv_allocated,
+        "physicalMemoryBytes": physical,
+        "memoryPressure": upstream.get("memory_pressure").and_then(Value::as_str),
+    }))
+}
+
+fn spawn_log_reader<R>(reader: R, logs: Arc<StdMutex<LogBuffer>>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let cleaned = line.trim_end();
+            if cleaned.is_empty() {
+                continue;
+            }
+            lock(&logs).push(cleaned.to_string());
+        }
+    });
 }
 
 async fn wait_ready(
@@ -175,7 +827,7 @@ async fn wait_ready(
     config: &SplashConfig,
     client: &reqwest::Client,
 ) -> Result<()> {
-    let deadline = Instant::now() + config.start_timeout;
+    let deadline = TokioInstant::now() + config.start_timeout;
     loop {
         if let Some(status) = child.try_wait()? {
             bail!("Splash exited before readiness: {status}");
@@ -186,19 +838,19 @@ async fn wait_ready(
             .timeout(Duration::from_millis(500))
             .send()
             .await;
-        if let Ok(response) = response {
-            if response.status().is_success() {
-                return Ok(());
-            }
+        if let Ok(response) = response
+            && response.status().is_success()
+        {
+            return Ok(());
         }
-        if Instant::now() >= deadline {
+        if TokioInstant::now() >= deadline {
             bail!("Splash did not become ready in time");
         }
         sleep(Duration::from_millis(200)).await;
     }
 }
 
-async fn stop_current(inner: &mut Inner, config: &SplashConfig) -> Result<()> {
+async fn stop_child(inner: &mut Inner, config: &SplashConfig) -> Result<()> {
     inner.current_model = None;
     let Some(mut child) = inner.child.take() else {
         return Ok(());
@@ -227,15 +879,162 @@ async fn stop_current(inner: &mut Inner, config: &SplashConfig) -> Result<()> {
 type UpstreamStream =
     Pin<Box<dyn Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send>>;
 
+struct RequestObserver {
+    manager: Arc<SplashManager>,
+    request_id: u64,
+    status_code: StatusCode,
+    started: Instant,
+    streaming: bool,
+    first_byte_at: Option<Instant>,
+    finished: bool,
+    sse_buffer: Vec<u8>,
+    json_buffer: Vec<u8>,
+    usage: Option<(Option<f64>, Option<f64>)>,
+}
+
+impl RequestObserver {
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        if self.first_byte_at.is_none() && !chunk.is_empty() {
+            self.first_byte_at = Some(Instant::now());
+        }
+        if self.streaming {
+            self.sse_buffer.extend_from_slice(chunk);
+            while let Some(position) = self.sse_buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.sse_buffer.drain(..=position).collect();
+                self.process_sse_line(&line);
+            }
+            if self.sse_buffer.len() > 512 * 1024 {
+                self.sse_buffer.clear();
+            }
+        } else if self.json_buffer.len() < 4 * 1024 * 1024 {
+            self.json_buffer.extend_from_slice(chunk);
+        }
+    }
+
+    fn process_sse_line(&mut self, line: &[u8]) {
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim();
+        let Some(data) = text.strip_prefix("data:") else {
+            return;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(data) {
+            self.capture_usage(&value);
+        }
+    }
+
+    fn capture_usage(&mut self, value: &Value) {
+        let Some(usage) = value.get("usage") else {
+            return;
+        };
+        let tokens_in = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_f64);
+        let tokens_out = usage
+            .get("completion_tokens")
+            .or_else(|| usage.get("output_tokens"))
+            .and_then(Value::as_f64);
+        if tokens_in.is_some() || tokens_out.is_some() {
+            self.usage = Some((tokens_in, tokens_out));
+        }
+    }
+
+    fn finish(&mut self, aborted: bool, upstream_error: bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if !self.streaming && !self.json_buffer.is_empty() {
+            if let Ok(value) = serde_json::from_slice::<Value>(&self.json_buffer) {
+                self.capture_usage(&value);
+            }
+        }
+        let duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = if self.streaming {
+            self.first_byte_at
+                .map(|first| first.duration_since(self.started).as_secs_f64() * 1000.0)
+        } else {
+            None
+        };
+        let (tokens_in, tokens_out) = self.usage.unwrap_or((None, None));
+        let prefill_tok_per_sec = match (tokens_in, ttft_ms) {
+            (Some(tokens), Some(ttft)) if ttft > 0.0 => {
+                Some((tokens / (ttft / 1000.0) * 100.0).round() / 100.0)
+            }
+            _ => None,
+        };
+        let decode_tok_per_sec = match (tokens_out, ttft_ms) {
+            (Some(tokens), Some(ttft)) if duration_ms > ttft => {
+                Some((tokens / ((duration_ms - ttft) / 1000.0) * 100.0).round() / 100.0)
+            }
+            (Some(tokens), _) if duration_ms > 0.0 => {
+                Some((tokens / (duration_ms / 1000.0) * 100.0).round() / 100.0)
+            }
+            _ => None,
+        };
+        let forced = if aborted {
+            Some("aborted".to_string())
+        } else if upstream_error {
+            Some("failed".to_string())
+        } else {
+            None
+        };
+        self.manager.finish_request(
+            self.request_id,
+            self.status_code.as_u16(),
+            forced,
+            self.usage,
+            duration_ms,
+            ttft_ms,
+            prefill_tok_per_sec,
+            decode_tok_per_sec,
+        );
+    }
+}
+
 struct LeaseStream {
     stream: UpstreamStream,
     _guard: OwnedMutexGuard<Inner>,
+    observer: Option<RequestObserver>,
 }
 
 impl Stream for LeaseStream {
     type Item = std::result::Result<Bytes, reqwest::Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().stream.as_mut().poll_next(cx)
+        let this = self.get_mut();
+        match this.stream.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                if let Some(observer) = this.observer.as_mut() {
+                    observer.push_chunk(&bytes);
+                }
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                if let Some(mut observer) = this.observer.take() {
+                    observer.finish(false, true);
+                }
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                if let Some(mut observer) = this.observer.take() {
+                    observer.finish(false, false);
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for LeaseStream {
+    fn drop(&mut self) {
+        if let Some(mut observer) = self.observer.take() {
+            observer.finish(true, false);
+        }
     }
 }
