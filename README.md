@@ -9,9 +9,11 @@ logs, dependency information, chat, user/API-key administration, and full model
 catalog management (add from curated presets and edit via dialogs, including
 OpenAI model ID, name, generation defaults, LoRA settings, max completion
 tokens, and default selection; models can only be added from the curated preset catalog
-(model family → format → variant, ordered by quantization type); the Hugging
-Face ID is fixed after creation; plus
-download and cancel, model switch, LoRA download, tombstone removal, and
+(model family → variant, ordered by quantization type; the format is selected
+automatically when a family has only one format); the Hugging Face ID is fixed
+after creation; plus
+download and cancel with repository/file progress, model switch, LoRA download,
+tombstone removal, and
 confirmed deletion of weights of removed models). Generation defaults and LoRA
 settings are stored with each model and applied to chat requests.
 

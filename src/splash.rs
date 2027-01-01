@@ -28,6 +28,7 @@ use tokio::{
 
 use crate::{
     catalog::{self, Model},
+    splash_output,
     stats::{StatRecord, Stats, now_iso},
 };
 
@@ -309,7 +310,10 @@ impl SplashManager {
             model.key.clone(),
             DownloadState {
                 stage: "downloading".to_string(),
-                progress: None,
+                progress: Some(json!({
+                    "repo": model.hugging_face_id,
+                    "file": null,
+                })),
                 error: None,
                 cancel: Some(cancel_tx),
             },
@@ -454,9 +458,14 @@ impl SplashManager {
     }
 
     fn observe_download_line(&self, model_key: &str, line: &str) {
-        let Some(percent) = parse_percent(line) else {
+        let observation = splash_output::parse_download_observation(line);
+        let percent = observation
+            .as_ref()
+            .and_then(|observation| observation.percent)
+            .or_else(|| splash_output::parse_percent(line));
+        if observation.is_none() && percent.is_none() {
             return;
-        };
+        }
         let mut status = lock(&self.status);
         if let Some(download) = status.downloads.get_mut(model_key)
             && download.stage == "downloading"
@@ -464,8 +473,27 @@ impl SplashManager {
             let mut progress = download
                 .progress
                 .clone()
-                .unwrap_or_else(|| json!({ "repo": null }));
-            progress["percent"] = json!(percent);
+                .unwrap_or_else(|| json!({ "repo": null, "file": null }));
+            if let Some(observation) = observation {
+                if let Some(repo) = observation.repo {
+                    progress["repo"] = json!(repo);
+                }
+                if let Some(file) = observation.file {
+                    progress["file"] = json!(file);
+                }
+                if let Some(done_bytes) = observation.done_bytes {
+                    progress["doneBytes"] = json!(done_bytes);
+                }
+                if let Some(total_bytes) = observation.total_bytes {
+                    progress["totalBytes"] = json!(total_bytes);
+                }
+                if let Some(bytes_per_second) = observation.bytes_per_second {
+                    progress["bytesPerSecond"] = json!(bytes_per_second);
+                }
+            }
+            if let Some(percent) = percent {
+                progress["percent"] = json!(percent);
+            }
             download.progress = Some(progress);
         }
     }
@@ -1497,23 +1525,6 @@ fn availability_json(status: &RuntimeStatus, model_key: &str, model_id: &str) ->
             "localAvailable": false,
         })
     }
-}
-
-fn parse_percent(line: &str) -> Option<f64> {
-    let index = line.find('%')?;
-    let prefix = &line[..index];
-    let number: String = prefix
-        .chars()
-        .rev()
-        .take_while(|character| character.is_ascii_digit() || *character == '.')
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    number
-        .parse::<f64>()
-        .ok()
-        .filter(|value| (0.0..=100.0).contains(value))
 }
 
 fn spawn_download_reader<R>(

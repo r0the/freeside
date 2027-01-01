@@ -6,6 +6,7 @@ mod dependencies;
 mod lora;
 mod model_presets;
 mod splash;
+mod splash_output;
 mod stats;
 mod tunnel;
 mod weights;

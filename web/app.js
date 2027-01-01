@@ -175,15 +175,38 @@ function availabilityInfo(availability) {
 function renderAvailability(container, availability) {
   const info = availabilityInfo(availability);
   addBadge(container, info.label, info.tone);
-  if (info.download) {
-    const parts = [];
-    if (Number.isFinite(Number(info.download.percent))) parts.push(`${Number(info.download.percent).toFixed(0)} %`);
-    if (info.download.doneBytes != null) parts.push(formatBytes(info.download.doneBytes));
-    if (info.download.totalBytes != null) parts.push(`/ ${formatBytes(info.download.totalBytes)}`);
-    if (info.download.bytesPerSecond) parts.push(`${formatBytes(info.download.bytesPerSecond)}/s`);
-    if (parts.length) container.append(makeElement("small", "", parts.join(" · ")));
-  }
   if (info.error) container.append(makeElement("small", "", info.error));
+}
+
+function makeDownloadProgress(download) {
+  const container = makeElement("div", "download-progress");
+  let percent = Number(download.percent);
+  if (!Number.isFinite(percent) && Number.isFinite(Number(download.doneBytes)) && Number(download.totalBytes) > 0) {
+    percent = (Number(download.doneBytes) / Number(download.totalBytes)) * 100;
+  }
+  const hasPercent = Number.isFinite(percent);
+  const label = makeElement("div", "download-progress-label");
+  label.append(makeElement("span", "download-progress-file", download.file || download.repo || "Downloading…"));
+  label.append(makeElement("span", "", hasPercent ? `${percent.toFixed(0)} %` : ""));
+  container.append(label);
+
+  const track = makeElement("div", "download-progress-track");
+  const bar = makeElement("div", "download-progress-bar");
+  if (hasPercent) {
+    bar.style.width = `${Math.min(100, Math.max(0, percent))}%`;
+  } else {
+    container.classList.add("download-progress-indeterminate");
+  }
+  track.append(bar);
+  container.append(track);
+
+  const parts = [];
+  if (download.doneBytes != null) parts.push(formatBytes(download.doneBytes));
+  if (download.totalBytes != null) parts.push(`/ ${formatBytes(download.totalBytes)}`);
+  if (download.bytesPerSecond) parts.push(`${formatBytes(download.bytesPerSecond)}/s`);
+  if (download.file && download.repo) parts.push(`Repo: ${download.repo}`);
+  if (parts.length) container.append(makeElement("small", "download-progress-detail", parts.join(" · ")));
+  return container;
 }
 
 function memorySummary(memory) {
@@ -732,20 +755,26 @@ function presetFamilies() {
 }
 
 function selectedPresetFamily() {
-  const index = Number(byId("model-family").value);
+  const value = byId("model-family").value;
+  if (value === "") return null;
+  const index = Number(value);
   return Number.isInteger(index) && index >= 0 ? presetFamilies()[index] : null;
 }
 
 function selectedPresetFormat() {
   const family = selectedPresetFamily();
-  const index = Number(byId("model-format").value);
-  return family && Number.isInteger(index) && index >= 0 ? family.formats?.[index] || null : null;
+  const value = byId("model-format").value;
+  if (!family || value === "") return null;
+  const index = Number(value);
+  return Number.isInteger(index) && index >= 0 ? family.formats?.[index] || null : null;
 }
 
 function selectedPresetVariant() {
   const format = selectedPresetFormat();
-  const index = Number(byId("model-variant").value);
-  return format && Number.isInteger(index) && index >= 0 ? format.variants?.[index] || null : null;
+  const value = byId("model-variant").value;
+  if (!format || value === "") return null;
+  const index = Number(value);
+  return Number.isInteger(index) && index >= 0 ? format.variants?.[index] || null : null;
 }
 
 function resetSelect(select, placeholder) {
@@ -753,6 +782,11 @@ function resetSelect(select, placeholder) {
   select.firstChild.value = "";
   select.value = "";
   select.disabled = true;
+}
+
+function setFormatFieldVisible(visible) {
+  byId("model-format-label").hidden = !visible;
+  byId("model-format").hidden = !visible;
 }
 
 function renderPresets() {
@@ -766,23 +800,32 @@ function renderPresets() {
   });
   resetSelect(byId("model-format"), "Choose a format…");
   resetSelect(byId("model-variant"), "Choose a variant…");
+  setFormatFieldVisible(false);
   byId("model-hugging-face-id-display").textContent = "—";
 }
 
 function renderPresetFormats() {
   const family = selectedPresetFamily();
+  const formats = family?.formats || [];
   const formatSelect = byId("model-format");
   formatSelect.replaceChildren(makeElement("option", "", "Choose a format…"));
   formatSelect.firstChild.value = "";
-  resetSelect(byId("model-variant"), "Choose a variant…");
-  byId("model-hugging-face-id-display").textContent = "—";
-  const formats = family?.formats || [];
   formats.forEach((format, index) => {
     const option = makeElement("option", "", format.format || `Format ${index + 1}`);
     option.value = String(index);
     formatSelect.append(option);
   });
-  formatSelect.disabled = formats.length === 0;
+  const singleFormat = formats.length === 1;
+  if (singleFormat) {
+    formatSelect.value = "0";
+    formatSelect.disabled = true;
+  } else {
+    formatSelect.disabled = formats.length === 0;
+  }
+  setFormatFieldVisible(formats.length > 1);
+  resetSelect(byId("model-variant"), "Choose a variant…");
+  byId("model-hugging-face-id-display").textContent = "—";
+  if (singleFormat) renderPresetVariants();
 }
 
 function renderPresetVariants() {
@@ -849,6 +892,7 @@ function renderCatalog() {
     if (model.state) addBadge(badges, formatValue(model.state), "warning");
     header.append(identity, badges);
     card.append(header);
+    if (availability.download) card.append(makeDownloadProgress(availability.download));
 
     const meta = makeElement("div", "model-meta");
     if (model.generationDefaults) meta.append(makeElement("div", "", `Generation: ${formatValue(model.generationDefaults)}`));
