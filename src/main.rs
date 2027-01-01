@@ -14,6 +14,11 @@ use std::env;
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, bail};
+use axum::extract::Request;
+use axum::http::HeaderValue;
+use axum::http::header::CACHE_CONTROL;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use sqlx::sqlite::SqlitePoolOptions;
 use tokio::{sync::watch, task::JoinSet};
 use tower_http::services::ServeDir;
@@ -37,7 +42,9 @@ async fn main() -> Result<()> {
     ));
     let splash_shutdown = splash.clone();
 
-    let app = api::router(pool, splash).fallback_service(ServeDir::new("web"));
+    let app = api::router(pool, splash)
+        .fallback_service(ServeDir::new("web"))
+        .layer(middleware::from_fn(revalidate_web_assets));
     let addr: SocketAddr = env::var("FREESIDE_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8000".to_string())
         .parse()?;
@@ -90,6 +97,17 @@ async fn main() -> Result<()> {
     }
     splash_shutdown.shutdown().await;
     Ok(())
+}
+
+async fn revalidate_web_assets(request: Request, next: Next) -> Response {
+    let is_api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    if !is_api && !response.headers().contains_key(CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    response
 }
 
 async fn shutdown_signal() {
