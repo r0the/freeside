@@ -15,7 +15,7 @@ use sqlx::SqlitePool;
 use crate::{
     auth::{self, Principal, Role},
     catalog,
-    splash::SplashManager,
+    splash::{self, SplashManager},
 };
 
 #[derive(Debug)]
@@ -25,7 +25,9 @@ enum ApiError {
     BadRequest(String),
     NotFound,
     Conflict(String),
-    BadGateway,
+    BadGateway(String),
+    ServiceUnavailable(String),
+    GatewayTimeout(String),
     Internal,
 }
 
@@ -37,7 +39,9 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::BadGateway => StatusCode::BAD_GATEWAY,
+            Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
+            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::GatewayTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -49,7 +53,9 @@ impl ApiError {
             Self::BadRequest(_) => "bad_request",
             Self::NotFound => "not_found",
             Self::Conflict(_) => "conflict",
-            Self::BadGateway => "bad_gateway",
+            Self::BadGateway(_) => "bad_gateway",
+            Self::ServiceUnavailable(_) => "service_unavailable",
+            Self::GatewayTimeout(_) => "gateway_timeout",
             Self::Internal => "internal_error",
         }
     }
@@ -61,7 +67,9 @@ impl ApiError {
             Self::BadRequest(message) => message.clone(),
             Self::NotFound => "Resource not found".to_string(),
             Self::Conflict(message) => message.clone(),
-            Self::BadGateway => "Splash request failed".to_string(),
+            Self::BadGateway(message) => message.clone(),
+            Self::ServiceUnavailable(message) => message.clone(),
+            Self::GatewayTimeout(message) => message.clone(),
             Self::Internal => "Internal server error".to_string(),
         }
     }
@@ -89,6 +97,26 @@ impl From<sqlx::Error> for ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(_: anyhow::Error) -> Self {
         Self::Internal
+    }
+}
+
+impl From<splash::ForwardError> for ApiError {
+    fn from(error: splash::ForwardError) -> Self {
+        match error {
+            splash::ForwardError::QueueFull => {
+                Self::ServiceUnavailable("Request queue is full".to_string())
+            }
+            splash::ForwardError::ShuttingDown => {
+                Self::ServiceUnavailable("Freeside is shutting down".to_string())
+            }
+            splash::ForwardError::QueueTimeout => {
+                Self::GatewayTimeout("Request queue wait timed out".to_string())
+            }
+            splash::ForwardError::UpstreamTimeout => {
+                Self::GatewayTimeout("Splash request timed out".to_string())
+            }
+            splash::ForwardError::Upstream(message) => Self::BadGateway(message),
+        }
     }
 }
 
@@ -275,7 +303,10 @@ pub fn router(pool: SqlitePool, splash: Arc<SplashManager>) -> Router {
         )
         .route("/api/admin/models/{key}/switch", post(switch_model))
         .route("/api/admin/models/{key}/lora", get(lora_availability))
-        .route("/api/admin/models/{key}/lora/download", post(download_lora))
+        .route(
+            "/api/admin/models/{key}/lora/download",
+            post(download_lora).delete(cancel_lora_download),
+        )
         .route(
             "/api/admin/models/{key}/weights",
             delete(delete_model_weights),
@@ -989,6 +1020,21 @@ async fn download_lora(
     Ok(Json(value))
 }
 
+async fn cancel_lora_download(
+    State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(&pool, &headers, Role::Admin).await?;
+    let model = require_model(&pool, &key).await?;
+    let value = manager
+        .cancel_lora_download(&model)
+        .await
+        .map_err(|error| ApiError::Conflict(format!("{error:#}")))?;
+    Ok(Json(value))
+}
+
 async fn delete_model_weights(
     State(pool): State<SqlitePool>,
     Extension(manager): Extension<Arc<SplashManager>>,
@@ -1118,7 +1164,7 @@ async fn chat(
     manager
         .forward_request(model, body, path, streaming)
         .await
-        .map_err(|_| ApiError::BadGateway)
+        .map_err(ApiError::from)
 }
 
 fn parse_roles(values: Vec<String>) -> Result<Vec<Role>, ApiError> {
@@ -1192,6 +1238,26 @@ mod tests {
         assert_eq!(update.active, Some(false));
     }
 
+    #[test]
+    fn forward_errors_map_to_http_statuses() {
+        assert_eq!(
+            ApiError::from(splash::ForwardError::QueueFull).status_code(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            ApiError::from(splash::ForwardError::QueueTimeout).status_code(),
+            axum::http::StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            ApiError::from(splash::ForwardError::UpstreamTimeout).status_code(),
+            axum::http::StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            ApiError::from(splash::ForwardError::Upstream("failed".into())).status_code(),
+            axum::http::StatusCode::BAD_GATEWAY
+        );
+    }
+
     #[tokio::test]
     async fn router_builds_with_all_routes() {
         let pool = SqlitePoolOptions::new()
@@ -1209,6 +1275,11 @@ mod tests {
                 api_key: "test-key".into(),
                 start_timeout: std::time::Duration::from_secs(1),
                 shutdown_timeout: std::time::Duration::from_secs(1),
+                request_timeout: std::time::Duration::from_secs(5),
+                queue_timeout: std::time::Duration::from_secs(1),
+                download_timeout: std::time::Duration::from_secs(5),
+                max_concurrent_requests: 4,
+                max_queued_requests: 32,
             },
             stats,
         ));
@@ -1257,6 +1328,11 @@ mod tests {
                 api_key: "test-key".into(),
                 start_timeout: std::time::Duration::from_secs(1),
                 shutdown_timeout: std::time::Duration::from_secs(1),
+                request_timeout: std::time::Duration::from_secs(5),
+                queue_timeout: std::time::Duration::from_secs(1),
+                download_timeout: std::time::Duration::from_secs(5),
+                max_concurrent_requests: 4,
+                max_queued_requests: 32,
             },
             stats,
         ));

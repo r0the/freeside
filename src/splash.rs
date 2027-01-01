@@ -1,10 +1,14 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     env, fs,
+    future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime},
 };
@@ -22,7 +26,8 @@ use sqlx::SqlitePool;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{Mutex, OwnedRwLockReadGuard, RwLock, oneshot},
+    sync::{Mutex, OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock, Semaphore, oneshot, watch},
+    task::JoinHandle,
     time::{Instant as TokioInstant, sleep, timeout},
 };
 
@@ -40,28 +45,58 @@ pub struct SplashConfig {
     pub api_key: String,
     pub start_timeout: Duration,
     pub shutdown_timeout: Duration,
+    /// Total upstream request timeout, including waiting for the response body.
+    pub request_timeout: Duration,
+    /// Maximum time a request may wait for a concurrency slot or model lease.
+    pub queue_timeout: Duration,
+    /// Overall timeout for one Splash model preparation process.
+    pub download_timeout: Duration,
+    pub max_concurrent_requests: usize,
+    /// Number of requests allowed to wait for a concurrency slot. Zero disables
+    /// queueing while still allowing requests which can start immediately.
+    pub max_queued_requests: usize,
 }
 
 impl SplashConfig {
     pub fn from_env() -> Result<Self> {
+        let request_timeout = duration_from_env("FREESIDE_SPLASH_REQUEST_TIMEOUT_SECONDS", "600")?;
+        let queue_timeout = duration_from_env("FREESIDE_SPLASH_QUEUE_TIMEOUT_SECONDS", "30")?;
+        let download_timeout =
+            duration_from_env("FREESIDE_SPLASH_DOWNLOAD_TIMEOUT_SECONDS", "3600")?;
+        let max_concurrent_requests = env::var("FREESIDE_SPLASH_MAX_CONCURRENT_REQUESTS")
+            .unwrap_or_else(|_| "4".to_string())
+            .parse()?;
+        let max_queued_requests = env::var("FREESIDE_SPLASH_MAX_QUEUED_REQUESTS")
+            .unwrap_or_else(|_| "32".to_string())
+            .parse()?;
+        if max_concurrent_requests == 0 {
+            bail!("FREESIDE_SPLASH_MAX_CONCURRENT_REQUESTS must be greater than zero");
+        }
         Ok(Self {
             command: env::var("FREESIDE_SPLASH_COMMAND").unwrap_or_else(|_| "splash".to_string()),
             port: env::var("FREESIDE_SPLASH_PORT")
                 .unwrap_or_else(|_| "8001".to_string())
                 .parse()?,
             api_key: crate::auth::random_token(),
-            start_timeout: Duration::from_secs(
-                env::var("FREESIDE_SPLASH_START_TIMEOUT_SECONDS")
-                    .unwrap_or_else(|_| "300".to_string())
-                    .parse()?,
-            ),
-            shutdown_timeout: Duration::from_secs(
-                env::var("FREESIDE_SPLASH_SHUTDOWN_TIMEOUT_SECONDS")
-                    .unwrap_or_else(|_| "10".to_string())
-                    .parse()?,
-            ),
+            start_timeout: duration_from_env("FREESIDE_SPLASH_START_TIMEOUT_SECONDS", "300")?,
+            shutdown_timeout: duration_from_env("FREESIDE_SPLASH_SHUTDOWN_TIMEOUT_SECONDS", "10")?,
+            request_timeout,
+            queue_timeout,
+            download_timeout,
+            max_concurrent_requests,
+            max_queued_requests,
         })
     }
+}
+
+fn duration_from_env(name: &str, default: &str) -> Result<Duration> {
+    let seconds: u64 = env::var(name)
+        .unwrap_or_else(|_| default.to_string())
+        .parse()?;
+    if seconds == 0 {
+        bail!("{name} must be greater than zero");
+    }
+    Ok(Duration::from_secs(seconds))
 }
 
 pub struct SplashManager {
@@ -74,6 +109,15 @@ pub struct SplashManager {
     /// Requests hold read leases for their entire upstream response stream.
     /// Model lifecycle operations hold a write lease instead.
     request_gate: Arc<RwLock<()>>,
+    request_slots: Arc<Semaphore>,
+    request_queue: Arc<RequestQueue>,
+    /// The preparation task and its PID remain tracked until cleanup finishes.
+    download_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    lora_downloads: Arc<StdMutex<BTreeMap<String, LoraDownloadState>>>,
+    next_lora_download_id: AtomicU64,
+    shutdown_tx: watch::Sender<bool>,
+    _shutdown_rx: watch::Receiver<bool>,
+    shutdown_complete: AtomicBool,
     status: Arc<StdMutex<RuntimeStatus>>,
     logs: Arc<StdMutex<LogBuffer>>,
     stats: Arc<Stats>,
@@ -86,6 +130,7 @@ struct Inner {
 
 struct RuntimeStatus {
     phase: String,
+    shutting_down: bool,
     error: Option<String>,
     started: Instant,
     proxy_started_at: String,
@@ -106,6 +151,65 @@ struct DownloadState {
     progress: Option<Value>,
     error: Option<String>,
     cancel: Option<oneshot::Sender<()>>,
+    pid: Option<u32>,
+}
+
+struct LoraDownloadState {
+    id: u64,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+struct LoraDownloadGuard {
+    downloads: Arc<StdMutex<BTreeMap<String, LoraDownloadState>>>,
+    model_key: String,
+    id: u64,
+}
+
+impl Drop for LoraDownloadGuard {
+    fn drop(&mut self) {
+        let mut downloads = lock(&self.downloads);
+        if downloads
+            .get(&self.model_key)
+            .is_some_and(|download| download.id == self.id)
+        {
+            downloads.remove(&self.model_key);
+        }
+    }
+}
+
+struct RequestQueue {
+    max_waiting: usize,
+    waiting: StdMutex<usize>,
+}
+
+struct QueueWaitGuard {
+    queue: Arc<RequestQueue>,
+    counted: bool,
+}
+
+impl QueueWaitGuard {
+    fn new(queue: Arc<RequestQueue>) -> Result<Self, ForwardError> {
+        let mut waiting = lock(&queue.waiting);
+        if *waiting >= queue.max_waiting {
+            return Err(ForwardError::QueueFull);
+        }
+        *waiting += 1;
+        drop(waiting);
+        Ok(Self {
+            queue,
+            counted: true,
+        })
+    }
+}
+
+impl Drop for QueueWaitGuard {
+    fn drop(&mut self) {
+        if self.counted {
+            let mut waiting = lock(&self.queue.waiting);
+            *waiting = waiting.saturating_sub(1);
+            self.counted = false;
+        }
+    }
 }
 
 struct ActiveRequest {
@@ -117,6 +221,117 @@ struct ActiveRequest {
     started: Instant,
     acquired: bool,
     streaming: bool,
+}
+
+#[derive(Debug)]
+pub enum ForwardError {
+    QueueFull,
+    QueueTimeout,
+    ShuttingDown,
+    UpstreamTimeout,
+    Upstream(String),
+}
+
+impl ForwardError {
+    fn status_code(&self) -> u16 {
+        match self {
+            Self::QueueFull | Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            Self::QueueTimeout | Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT.as_u16(),
+            Self::Upstream(_) => StatusCode::BAD_GATEWAY.as_u16(),
+        }
+    }
+
+    fn outcome(&self) -> &'static str {
+        match self {
+            Self::ShuttingDown => "aborted",
+            Self::QueueTimeout | Self::UpstreamTimeout => "timeout",
+            _ => "failed",
+        }
+    }
+}
+
+impl From<reqwest::Error> for ForwardError {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::UpstreamTimeout
+        } else {
+            Self::Upstream(error.to_string())
+        }
+    }
+}
+
+impl From<anyhow::Error> for ForwardError {
+    fn from(error: anyhow::Error) -> Self {
+        let is_timeout = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+        });
+        if is_timeout {
+            Self::UpstreamTimeout
+        } else {
+            Self::Upstream(format!("{error:#}"))
+        }
+    }
+}
+
+struct RequestLease {
+    _permit: OwnedSemaphorePermit,
+    _gate: OwnedRwLockReadGuard<()>,
+}
+
+struct PendingRequestGuard {
+    manager: Arc<SplashManager>,
+    id: u64,
+    armed: bool,
+}
+
+impl PendingRequestGuard {
+    fn new(manager: Arc<SplashManager>, id: u64) -> Self {
+        Self {
+            manager,
+            id,
+            armed: true,
+        }
+    }
+
+    fn finish(mut self, status_code: u16, outcome: &str) {
+        self.armed = false;
+        let duration_ms = self.manager.request_duration_ms(self.id);
+        self.manager.finish_request(
+            self.id,
+            status_code,
+            Some(outcome.to_string()),
+            None,
+            duration_ms,
+            None,
+            None,
+            None,
+        );
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let duration_ms = self.manager.request_duration_ms(self.id);
+            self.manager.finish_request(
+                self.id,
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                Some("aborted".to_string()),
+                None,
+                duration_ms,
+                None,
+                None,
+                None,
+            );
+        }
+    }
 }
 
 struct LogLine {
@@ -214,9 +429,17 @@ impl LogBuffer {
 
 impl SplashManager {
     pub fn new(pool: SqlitePool, config: SplashConfig, stats: Arc<Stats>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(config.request_timeout)
+            .build()
+            .expect("valid Splash HTTP client configuration");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let max_concurrent_requests = config.max_concurrent_requests.max(1);
+        let max_queued_requests = config.max_queued_requests;
         Self {
             config,
-            client: reqwest::Client::new(),
+            client,
             pool,
             inner: Arc::new(Mutex::new(Inner {
                 child: None,
@@ -224,8 +447,20 @@ impl SplashManager {
             })),
             operation_lock: Arc::new(Mutex::new(())),
             request_gate: Arc::new(RwLock::new(())),
+            request_slots: Arc::new(Semaphore::new(max_concurrent_requests)),
+            request_queue: Arc::new(RequestQueue {
+                max_waiting: max_queued_requests,
+                waiting: StdMutex::new(0),
+            }),
+            download_task: Arc::new(Mutex::new(None)),
+            lora_downloads: Arc::new(StdMutex::new(BTreeMap::new())),
+            next_lora_download_id: AtomicU64::new(0),
+            shutdown_tx,
+            _shutdown_rx: shutdown_rx,
+            shutdown_complete: AtomicBool::new(false),
             status: Arc::new(StdMutex::new(RuntimeStatus {
                 phase: "stopped".to_string(),
+                shutting_down: false,
                 error: None,
                 started: Instant::now(),
                 proxy_started_at: now_iso(),
@@ -245,28 +480,126 @@ impl SplashManager {
         }
     }
 
-    pub async fn shutdown(&self) {
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self._shutdown_rx.borrow()
+    }
+
+    /// Marks shutdown before listeners are drained. Queued requests, active
+    /// upstream streams and both download implementations observe this signal.
+    pub async fn begin_shutdown(&self) {
         {
             let mut status = lock(&self.status);
-            if status.current_model.is_some() || status.phase == "ready" {
+            status.shutting_down = true;
+            if status.phase != "stopped" {
                 status.phase = "stopping".to_string();
             }
         }
-        let _operation = self.operation_lock.clone().lock_owned().await;
-        let _request = self.request_gate.clone().write_owned().await;
-        let mut inner = self.inner.lock().await;
-        if let Err(error) = stop_child(&mut inner, &self.config).await {
-            eprintln!("Failed to stop Splash: {error:#}");
+        let _ = self.shutdown_tx.send(true);
+
+        let model_cancellations = {
+            let mut status = lock(&self.status);
+            status
+                .downloads
+                .values_mut()
+                .filter(|download| {
+                    matches!(
+                        download.stage.as_str(),
+                        "checking" | "downloading" | "finalizing" | "cancelling"
+                    )
+                })
+                .filter_map(|download| download.cancel.take())
+                .collect::<Vec<_>>()
+        };
+        let lora_cancellations = {
+            let mut downloads = lock(&self.lora_downloads);
+            downloads
+                .values_mut()
+                .filter_map(|download| download.cancel.take())
+                .collect::<Vec<_>>()
+        };
+        for cancel in model_cancellations.into_iter().chain(lora_cancellations) {
+            let _ = cancel.send(());
         }
+    }
+
+    pub async fn shutdown(&self) {
+        if self.shutdown_complete.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.begin_shutdown().await;
+
+        // A saved JoinHandle lets shutdown wait for normal cancellation, but
+        // never wait forever if a process or its cleanup is stuck.
+        let handle = self.download_task.lock().await.take();
+        if let Some(mut handle) = handle
+            && timeout(self.config.shutdown_timeout, &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+            let _ = timeout(Duration::from_millis(500), &mut handle).await;
+        }
+
+        let stop = async {
+            let _operation = self.operation_lock.clone().lock_owned().await;
+            let _request = self.request_gate.clone().write_owned().await;
+            let mut inner = self.inner.lock().await;
+            if let Err(error) = stop_child(&mut inner, &self.config).await {
+                eprintln!("Failed to stop Splash: {error:#}");
+            }
+        };
+        if timeout(self.config.shutdown_timeout, stop).await.is_err() {
+            eprintln!("Splash shutdown timed out; killing tracked process groups");
+        }
+
+        // This also covers a start/switch which was cancelled while holding
+        // the inner mutex before its Child could be stored in Inner.
+        self.emergency_cleanup();
         let mut status = lock(&self.status);
         status.phase = "stopped".to_string();
+        status.shutting_down = true;
         status.current_model = None;
         status.ready_at = None;
         status.pid = None;
+        status.downloads.retain(|_, download| {
+            !matches!(
+                download.stage.as_str(),
+                "checking" | "downloading" | "finalizing" | "cancelling"
+            )
+        });
+        for download in status.downloads.values_mut() {
+            download.pid = None;
+            download.cancel = None;
+        }
+    }
+
+    fn emergency_cleanup(&self) {
+        let status = lock(&self.status);
+        let mut pids = Vec::new();
+        if let Some(pid) = status.pid {
+            pids.push(pid);
+        }
+        pids.extend(
+            status
+                .downloads
+                .values()
+                .filter_map(|download| download.pid),
+        );
+        for pid in pids {
+            signal_process_group(Some(pid), libc::SIGKILL);
+        }
     }
 
     pub fn splash_command(&self) -> &str {
         &self.config.command
+    }
+
+    pub fn shutdown_timeout(&self) -> Duration {
+        self.config.shutdown_timeout
     }
 
     pub fn loaded_model_key(&self) -> Option<String> {
@@ -301,7 +634,16 @@ impl SplashManager {
     }
 
     pub async fn start_download(self: &Arc<Self>, model: Model) -> Result<Value> {
+        let mut task_slot = self.download_task.lock().await;
+        if let Some(handle) = task_slot.take()
+            && !handle.is_finished()
+        {
+            bail!("The previous download is still cleaning up");
+        }
         let mut status = lock(&self.status);
+        if status.shutting_down || self.is_shutting_down() {
+            bail!("Freeside is shutting down");
+        }
         let active = status.downloads.values().any(|download| {
             matches!(
                 download.stage.as_str(),
@@ -325,15 +667,18 @@ impl SplashManager {
                 })),
                 error: None,
                 cancel: Some(cancel_tx),
+                pid: None,
             },
         );
         let availability = availability_json(&status, &model.key, &model.hugging_face_id);
         drop(status);
         let manager = self.clone();
         let model_for_task = model.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             manager.run_download(model_for_task, cancel_rx).await;
         });
+        *task_slot = Some(handle);
+        drop(task_slot);
         Ok(json!({
             "object": "proxy.download",
             "model": model.name,
@@ -342,6 +687,24 @@ impl SplashManager {
     }
 
     async fn run_download(self: Arc<Self>, model: Model, mut cancel_rx: oneshot::Receiver<()>) {
+        enum DownloadEvent {
+            Poll,
+            Cancel,
+            Shutdown,
+            Timeout,
+        }
+        enum ProbeEvent {
+            Ready(bool),
+            Cancel,
+            Shutdown,
+            Timeout,
+        }
+
+        let mut shutdown_rx = self.subscribe_shutdown();
+        if self.is_shutting_down() || cancel_rx.try_recv().is_ok() {
+            lock(&self.status).downloads.remove(&model.key);
+            return;
+        }
         let prep_port = match std::net::TcpListener::bind(("127.0.0.1", 0))
             .ok()
             .and_then(|listener| listener.local_addr().ok())
@@ -388,6 +751,16 @@ impl SplashManager {
                 return;
             }
         };
+        let pid = child.id();
+        {
+            let mut status = lock(&self.status);
+            if let Some(download) = status.downloads.get_mut(&model.key) {
+                download.pid = pid;
+            }
+        }
+        // If this task is aborted while waiting or probing, its Drop still
+        // terminates the whole process group rather than only the direct child.
+        let mut process_guard = ProcessGroupGuard::new(pid);
         let recent: Arc<StdMutex<VecDeque<String>>> = Arc::new(StdMutex::new(VecDeque::new()));
         if let Some(stdout) = child.stdout.take() {
             spawn_download_reader(stdout, self.clone(), model.key.clone(), recent.clone());
@@ -399,31 +772,47 @@ impl SplashManager {
         let mut success = false;
         let mut cancelled = false;
         let mut failure: Option<String> = None;
+        let deadline = sleep(self.config.download_timeout);
+        tokio::pin!(deadline);
         loop {
-            let cancel = tokio::select! {
-                _ = &mut cancel_rx => true,
-                _ = sleep(Duration::from_millis(250)) => false,
+            let event = tokio::select! {
+                _ = &mut cancel_rx => DownloadEvent::Cancel,
+                _ = wait_for_shutdown(&mut shutdown_rx) => DownloadEvent::Shutdown,
+                _ = &mut deadline => DownloadEvent::Timeout,
+                _ = sleep(Duration::from_millis(250)) => DownloadEvent::Poll,
             };
-            if cancel {
-                cancelled = true;
-                break;
+            match event {
+                DownloadEvent::Poll => {}
+                DownloadEvent::Cancel | DownloadEvent::Shutdown => {
+                    cancelled = true;
+                    break;
+                }
+                DownloadEvent::Timeout => {
+                    failure = Some(format!(
+                        "Download timed out after {} seconds",
+                        self.config.download_timeout.as_secs()
+                    ));
+                    break;
+                }
             }
             match child.try_wait() {
                 Ok(Some(exit)) => {
-                    if !exit.success() {
-                        let detail = {
-                            let lines = lock(&recent);
-                            if lines.is_empty() {
-                                String::new()
-                            } else {
-                                format!(
-                                    ": {}",
-                                    lines.iter().cloned().collect::<Vec<_>>().join(" | ")
-                                )
-                            }
-                        };
-                        failure = Some(format!("Download process exited ({exit}){detail}"));
-                    }
+                    let detail = {
+                        let lines = lock(&recent);
+                        if lines.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                ": {}",
+                                lines.iter().cloned().collect::<Vec<_>>().join(" | ")
+                            )
+                        }
+                    };
+                    failure = Some(if exit.success() {
+                        format!("Download process exited before readiness{detail}")
+                    } else {
+                        format!("Download process exited ({exit}){detail}")
+                    });
                     break;
                 }
                 Ok(None) => {}
@@ -432,12 +821,43 @@ impl SplashManager {
                     break;
                 }
             }
-            if self.probe_ready(prep_port).await {
-                success = true;
-                break;
+            let probe = tokio::select! {
+                ready = self.probe_ready(prep_port) => ProbeEvent::Ready(ready),
+                _ = &mut cancel_rx => ProbeEvent::Cancel,
+                _ = wait_for_shutdown(&mut shutdown_rx) => ProbeEvent::Shutdown,
+                _ = &mut deadline => ProbeEvent::Timeout,
+            };
+            match probe {
+                ProbeEvent::Ready(true) => {
+                    success = true;
+                    break;
+                }
+                ProbeEvent::Ready(false) => {}
+                ProbeEvent::Cancel | ProbeEvent::Shutdown => {
+                    cancelled = true;
+                    break;
+                }
+                ProbeEvent::Timeout => {
+                    failure = Some(format!(
+                        "Download timed out after {} seconds",
+                        self.config.download_timeout.as_secs()
+                    ));
+                    break;
+                }
             }
         }
-        terminate_child(&mut child).await;
+        let exited = terminate_child(&mut child, self.config.shutdown_timeout).await;
+        if exited {
+            process_guard.disarm();
+        }
+        {
+            let mut status = lock(&self.status);
+            if let Some(download) = status.downloads.get_mut(&model.key)
+                && download.pid == pid
+            {
+                download.pid = None;
+            }
+        }
         if cancelled {
             let mut status = lock(&self.status);
             status.downloads.remove(&model.key);
@@ -450,6 +870,7 @@ impl SplashManager {
                 download.progress = None;
                 download.error = None;
                 download.cancel = None;
+                download.pid = None;
             }
         } else {
             let message = failure.unwrap_or_else(|| "Download failed".to_string());
@@ -463,6 +884,7 @@ impl SplashManager {
             download.stage = "failed".to_string();
             download.error = Some(message.to_string());
             download.cancel = None;
+            download.pid = None;
         }
     }
 
@@ -544,6 +966,15 @@ impl SplashManager {
     }
 
     pub async fn switch_model(self: &Arc<Self>, model: Model) -> Result<Value> {
+        let mut shutdown_rx = self.subscribe_shutdown();
+        let switch = self.switch_model_inner(model);
+        tokio::select! {
+            result = switch => result,
+            _ = wait_for_shutdown(&mut shutdown_rx) => bail!("Freeside is shutting down"),
+        }
+    }
+
+    async fn switch_model_inner(self: &Arc<Self>, model: Model) -> Result<Value> {
         let _operation = self.operation_lock.clone().lock_owned().await;
         let already_current = {
             let inner = self.inner.lock().await;
@@ -595,14 +1026,64 @@ impl SplashManager {
 
     pub async fn download_lora(&self, model: &Model) -> Result<Value> {
         let lora = self.model_lora(model).await?;
-        crate::lora::ensure_downloaded(&lora)
-            .await
-            .map_err(anyhow::Error::msg)?;
+        if self.is_shutting_down() || lock(&self.status).shutting_down {
+            bail!("Freeside is shutting down");
+        }
+        let id = self.next_lora_download_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        {
+            let mut downloads = lock(&self.lora_downloads);
+            if downloads.contains_key(&model.key) {
+                bail!("A LoRA download is already in progress for this model");
+            }
+            downloads.insert(
+                model.key.clone(),
+                LoraDownloadState {
+                    id,
+                    cancel: Some(cancel_tx),
+                },
+            );
+        }
+        let _guard = LoraDownloadGuard {
+            downloads: self.lora_downloads.clone(),
+            model_key: model.key.clone(),
+            id,
+        };
+        let mut shutdown_rx = self.subscribe_shutdown();
+        let result = tokio::select! {
+            result = crate::lora::ensure_downloaded_with_timeout(&lora, self.config.download_timeout) => result,
+            _ = &mut cancel_rx => {
+                return Err(anyhow::anyhow!("LoRA download cancelled"));
+            }
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                return Err(anyhow::anyhow!("LoRA download cancelled because Freeside is shutting down"));
+            }
+        };
+        result.map_err(anyhow::Error::msg)?;
         Ok(json!({
             "object": "model.lora.download",
             "key": model.key,
             "id": lora.id,
             "available": true,
+        }))
+    }
+
+    pub async fn cancel_lora_download(&self, model: &Model) -> Result<Value> {
+        let mut downloads = lock(&self.lora_downloads);
+        let Some(download) = downloads.get_mut(&model.key) else {
+            return Ok(json!({
+                "object": "model.lora.download.cancel",
+                "model": model.name,
+                "status": "not_running",
+            }));
+        };
+        if let Some(cancel) = download.cancel.take() {
+            let _ = cancel.send(());
+        }
+        Ok(json!({
+            "object": "model.lora.download.cancel",
+            "model": model.name,
+            "status": "cancelling",
         }))
     }
 
@@ -618,20 +1099,56 @@ impl SplashManager {
         &self,
         request_id: u64,
         model: &Model,
-    ) -> Result<OwnedRwLockReadGuard<()>> {
+    ) -> Result<RequestLease, ForwardError> {
+        let mut shutdown_rx = self.subscribe_shutdown();
+        let acquisition = self.acquire_request_lease_inner(request_id, model);
+        tokio::select! {
+            result = acquisition => result,
+            _ = wait_for_shutdown(&mut shutdown_rx) => Err(ForwardError::ShuttingDown),
+            _ = sleep(self.config.queue_timeout) => Err(ForwardError::QueueTimeout),
+        }
+    }
+
+    async fn acquire_request_lease_inner(
+        &self,
+        request_id: u64,
+        model: &Model,
+    ) -> Result<RequestLease, ForwardError> {
+        // Try immediately first so a full queue does not reject requests which
+        // can already start. Only actual semaphore waiters consume queue slots.
+        let permit = match self.request_slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let queue_guard = QueueWaitGuard::new(self.request_queue.clone())?;
+                let permit = self
+                    .request_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ForwardError::ShuttingDown)?;
+                drop(queue_guard);
+                permit
+            }
+        };
+
         // Keep the operation lock until the read lease is held. This prevents a
         // model switch between checking the loaded model and forwarding.
         let _operation = self.operation_lock.clone().lock_owned().await;
-        let read_guard = self.request_gate.clone().read_owned().await;
         let current_model = {
             let inner = self.inner.lock().await;
             inner.current_model.clone()
         };
         if current_model.as_deref() == Some(model.key.as_str()) {
+            let read_guard = self.request_gate.clone().read_owned().await;
+            if self.is_shutting_down() {
+                return Err(ForwardError::ShuttingDown);
+            }
             self.mark_acquired(request_id);
-            return Ok(read_guard);
+            return Ok(RequestLease {
+                _permit: permit,
+                _gate: read_guard,
+            });
         }
-        drop(read_guard);
 
         // A model change needs exclusive access. Other requests wait on the
         // operation lock, so existing readers can drain without new readers
@@ -640,7 +1157,9 @@ impl SplashManager {
         {
             let mut inner = self.inner.lock().await;
             if inner.current_model.as_deref() != Some(model.key.as_str()) {
-                self.start_model(&mut inner, model).await?;
+                self.start_model(&mut inner, model)
+                    .await
+                    .map_err(ForwardError::from)?;
             }
         }
         drop(write_guard);
@@ -648,8 +1167,14 @@ impl SplashManager {
         // The operation lock is still held, so no other lifecycle operation
         // can change the model before this request gets its read lease.
         let read_guard = self.request_gate.clone().read_owned().await;
+        if self.is_shutting_down() {
+            return Err(ForwardError::ShuttingDown);
+        }
         self.mark_acquired(request_id);
-        Ok(read_guard)
+        Ok(RequestLease {
+            _permit: permit,
+            _gate: read_guard,
+        })
     }
 
     pub async fn forward_request(
@@ -658,71 +1183,56 @@ impl SplashManager {
         body: Vec<u8>,
         path: String,
         streaming: bool,
-    ) -> Result<Response> {
-        let (request_id, request_started) = self.begin_request(&model, path, streaming);
+    ) -> Result<Response, ForwardError> {
+        let (request_id, request_started) = self.begin_request(&model, path, streaming)?;
+        let pending = PendingRequestGuard::new(self.clone(), request_id);
         let lease = match self.acquire_request_lease(request_id, &model).await {
             Ok(lease) => lease,
             Err(error) => {
-                let duration_ms = self.request_duration_ms(request_id);
-                self.finish_request(
-                    request_id,
-                    StatusCode::BAD_GATEWAY.as_u16(),
-                    Some("failed".to_string()),
-                    None,
-                    duration_ms,
-                    None,
-                    None,
-                    None,
-                );
+                pending.finish(error.status_code(), error.outcome());
                 return Err(error);
             }
         };
 
-        let response = self
-            .client
-            .post(format!(
-                "http://127.0.0.1:{}/v1/chat/completions",
-                self.config.port
-            ))
-            .bearer_auth(&self.config.api_key)
-            .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await;
+        let response = {
+            let mut shutdown_rx = self.subscribe_shutdown();
+            tokio::select! {
+                response = self
+                    .client
+                    .post(format!(
+                        "http://127.0.0.1:{}/v1/chat/completions",
+                        self.config.port
+                    ))
+                    .bearer_auth(&self.config.api_key)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .send() => response,
+                _ = sleep(self.config.request_timeout) => {
+                    let error = ForwardError::UpstreamTimeout;
+                    pending.finish(error.status_code(), error.outcome());
+                    return Err(error);
+                }
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    let error = ForwardError::ShuttingDown;
+                    pending.finish(error.status_code(), error.outcome());
+                    return Err(error);
+                }
+            }
+        };
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                drop(lease);
-                let duration_ms = self.request_duration_ms(request_id);
-                self.finish_request(
-                    request_id,
-                    StatusCode::BAD_GATEWAY.as_u16(),
-                    Some("failed".to_string()),
-                    None,
-                    duration_ms,
-                    None,
-                    None,
-                    None,
-                );
-                return Err(error.into());
+                let error = ForwardError::from(error);
+                pending.finish(error.status_code(), error.outcome());
+                return Err(error);
             }
         };
         let status_code = match StatusCode::from_u16(response.status().as_u16()) {
             Ok(status_code) => status_code,
             Err(error) => {
-                drop(lease);
-                let duration_ms = self.request_duration_ms(request_id);
-                self.finish_request(
-                    request_id,
-                    StatusCode::BAD_GATEWAY.as_u16(),
-                    Some("failed".to_string()),
-                    None,
-                    duration_ms,
-                    None,
-                    None,
-                    None,
-                );
-                return Err(error.into());
+                let error = ForwardError::Upstream(error.to_string());
+                pending.finish(error.status_code(), error.outcome());
+                return Err(error);
             }
         };
         let content_type = response.headers().get(CONTENT_TYPE).cloned();
@@ -745,11 +1255,8 @@ impl SplashManager {
             usage: None,
             timings: RequestTimings::default(),
         };
-        let leased = LeaseStream {
-            stream,
-            _guard: lease,
-            observer: Some(observer),
-        };
+        pending.disarm();
+        let leased = LeaseStream::new(stream, lease, observer, self.subscribe_shutdown());
         let mut result = Response::new(Body::from_stream(leased));
         *result.status_mut() = status_code;
         if let Some(value) = content_type {
@@ -758,8 +1265,16 @@ impl SplashManager {
         Ok(result)
     }
 
-    fn begin_request(&self, model: &Model, path: String, streaming: bool) -> (u64, Instant) {
+    fn begin_request(
+        &self,
+        model: &Model,
+        path: String,
+        streaming: bool,
+    ) -> Result<(u64, Instant), ForwardError> {
         let mut status = lock(&self.status);
+        if status.shutting_down || self.is_shutting_down() {
+            return Err(ForwardError::ShuttingDown);
+        }
         status.next_request_id += 1;
         let id = status.next_request_id;
         let started = Instant::now();
@@ -776,7 +1291,7 @@ impl SplashManager {
                 streaming,
             },
         );
-        (id, started)
+        Ok((id, started))
     }
 
     fn mark_acquired(&self, id: u64) {
@@ -922,6 +1437,9 @@ impl SplashManager {
                 return Err(error.into());
             }
         };
+        let pid = child.id();
+        lock(&self.status).pid = pid;
+        let mut process_guard = ProcessGroupGuard::new(pid);
         if let Some(stdout) = child.stdout.take() {
             spawn_log_reader(stdout, self.logs.clone());
         }
@@ -929,12 +1447,19 @@ impl SplashManager {
             spawn_log_reader(stderr, self.logs.clone());
         }
 
-        match wait_ready(&mut child, &self.config, &self.client).await {
+        match wait_ready(
+            &mut child,
+            &self.config,
+            &self.client,
+            self.subscribe_shutdown(),
+        )
+        .await
+        {
             Ok(()) => {
                 let ready_at = now_iso();
                 let duration_ms = started_instant.elapsed().as_millis() as u64;
-                let pid = child.id();
                 inner.child = Some(child);
+                process_guard.disarm();
                 inner.current_model = Some(model.key.clone());
                 {
                     let mut status = lock(&self.status);
@@ -959,8 +1484,10 @@ impl SplashManager {
                 Ok(())
             }
             Err(error) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let exited = terminate_child(&mut child, self.config.shutdown_timeout).await;
+                if exited {
+                    process_guard.disarm();
+                }
                 let message = format!("{error:#}");
                 self.mark_start_failure(&message, model, started_instant);
                 Err(error)
@@ -1170,7 +1697,7 @@ impl SplashManager {
             "proxyStartedAt": lock(&self.status).proxy_started_at.clone(),
             "lastSwitchMs": last_switch_ms,
             "pendingSwitch": null,
-            "shuttingDown": false,
+            "shuttingDown": lock(&self.status).shutting_down,
             "controlEnabled": true,
             "error": error,
             "loading": null,
@@ -1694,23 +2221,74 @@ fn spawn_download_reader<R>(
     });
 }
 
-async fn terminate_child(child: &mut Child) {
-    let pid = child.id();
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGTERM);
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            signal_process_group(self.pid, libc::SIGKILL);
         }
     }
-    if timeout(Duration::from_secs(5), child.wait()).await.is_err() {
-        #[cfg(unix)]
-        if let Some(pid) = pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
+}
+
+fn signal_process_group(pid: Option<u32>, signal: i32) {
+    #[cfg(unix)]
+    if let Some(pid) = pid
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+    {
+        unsafe {
+            libc::kill(-pid, signal);
+            libc::kill(pid, signal);
         }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, signal);
+}
+
+/// Terminates a child and its process group with two bounded waits. The guard
+/// is also armed while this function runs, so cancelling the future is safe.
+async fn terminate_child(child: &mut Child, grace: Duration) -> bool {
+    let pid = child.id();
+    let mut guard = ProcessGroupGuard::new(pid);
+    signal_process_group(pid, libc::SIGCONT);
+    signal_process_group(pid, libc::SIGTERM);
+    if timeout(grace, child.wait()).await.is_ok() {
+        guard.disarm();
+        return true;
+    }
+    signal_process_group(pid, libc::SIGKILL);
+    let _ = child.start_kill();
+    let exited = timeout(Duration::from_millis(500), child.wait())
+        .await
+        .is_ok();
+    if exited {
+        guard.disarm();
+    }
+    exited
+}
+
+pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -1734,18 +2312,21 @@ async fn wait_ready(
     child: &mut Child,
     config: &SplashConfig,
     client: &reqwest::Client,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let deadline = TokioInstant::now() + config.start_timeout;
     loop {
         if let Some(status) = child.try_wait()? {
             bail!("Splash exited before readiness: {status}");
         }
-        let response = client
-            .get(format!("http://127.0.0.1:{}/ready", config.port))
-            .bearer_auth(&config.api_key)
-            .timeout(Duration::from_millis(500))
-            .send()
-            .await;
+        let response = tokio::select! {
+            response = client
+                .get(format!("http://127.0.0.1:{}/ready", config.port))
+                .bearer_auth(&config.api_key)
+                .timeout(Duration::from_millis(500))
+                .send() => response,
+            _ = wait_for_shutdown(&mut shutdown_rx) => bail!("Shutdown requested"),
+        };
         if let Ok(response) = response
             && response.status().is_success()
         {
@@ -1754,7 +2335,10 @@ async fn wait_ready(
         if TokioInstant::now() >= deadline {
             bail!("Splash did not become ready in time");
         }
-        sleep(Duration::from_millis(200)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_millis(200)) => {}
+            _ = wait_for_shutdown(&mut shutdown_rx) => bail!("Shutdown requested"),
+        }
     }
 }
 
@@ -1763,23 +2347,8 @@ async fn stop_child(inner: &mut Inner, config: &SplashConfig) -> Result<()> {
     let Some(mut child) = inner.child.take() else {
         return Ok(());
     };
-    let pid = child.id();
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGTERM);
-        }
-    }
-    let exited = timeout(config.shutdown_timeout, child.wait()).await.is_ok();
-    if !exited {
-        #[cfg(unix)]
-        if let Some(pid) = pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+    if !terminate_child(&mut child, config.shutdown_timeout).await {
+        bail!("Splash process did not exit within the shutdown timeout");
     }
     Ok(())
 }
@@ -1928,8 +2497,42 @@ impl RequestObserver {
 
 struct LeaseStream {
     stream: UpstreamStream,
-    _guard: OwnedRwLockReadGuard<()>,
+    lease: Option<RequestLease>,
     observer: Option<RequestObserver>,
+    shutdown_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    ended: bool,
+}
+
+impl LeaseStream {
+    fn new(
+        stream: UpstreamStream,
+        lease: RequestLease,
+        observer: RequestObserver,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let shutdown_wait = Box::pin(async move {
+            wait_for_shutdown(&mut shutdown_rx).await;
+        });
+        Self {
+            stream,
+            lease: Some(lease),
+            observer: Some(observer),
+            shutdown_wait: Some(shutdown_wait),
+            ended: false,
+        }
+    }
+
+    fn finish(&mut self, aborted: bool, upstream_error: bool) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        self.lease.take();
+        self.shutdown_wait.take();
+        if let Some(mut observer) = self.observer.take() {
+            observer.finish(aborted, upstream_error);
+        }
+    }
 }
 
 impl Stream for LeaseStream {
@@ -1937,6 +2540,19 @@ impl Stream for LeaseStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.ended {
+            return Poll::Ready(None);
+        }
+
+        let shutdown = match this.shutdown_wait.as_mut() {
+            Some(wait) => wait.as_mut().poll(cx).is_ready(),
+            None => false,
+        };
+        if shutdown {
+            this.finish(true, false);
+            return Poll::Ready(None);
+        }
+
         match this.stream.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
                 if let Some(observer) = this.observer.as_mut() {
@@ -1945,15 +2561,11 @@ impl Stream for LeaseStream {
                 Poll::Ready(Some(Ok(bytes)))
             }
             Poll::Ready(Some(Err(error))) => {
-                if let Some(mut observer) = this.observer.take() {
-                    observer.finish(false, true);
-                }
+                this.finish(false, true);
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
-                if let Some(mut observer) = this.observer.take() {
-                    observer.finish(false, false);
-                }
+                this.finish(false, false);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -1963,9 +2575,7 @@ impl Stream for LeaseStream {
 
 impl Drop for LeaseStream {
     fn drop(&mut self) {
-        if let Some(mut observer) = self.observer.take() {
-            observer.finish(true, false);
-        }
+        self.finish(true, false);
     }
 }
 
@@ -1994,6 +2604,7 @@ mod tests {
     fn empty_runtime_status() -> RuntimeStatus {
         RuntimeStatus {
             phase: "ready".into(),
+            shutting_down: false,
             error: None,
             started: Instant::now(),
             proxy_started_at: now_iso(),
@@ -2044,6 +2655,11 @@ mod tests {
                 api_key: "test-key".into(),
                 start_timeout: std::time::Duration::from_secs(1),
                 shutdown_timeout: std::time::Duration::from_secs(1),
+                request_timeout: std::time::Duration::from_secs(5),
+                queue_timeout: std::time::Duration::from_secs(1),
+                download_timeout: std::time::Duration::from_secs(5),
+                max_concurrent_requests: 4,
+                max_queued_requests: 32,
             },
             stats,
         ));
@@ -2087,6 +2703,30 @@ mod tests {
         drop(first);
         drop(second);
         assert_eq!(max_active.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn queue_wait_guard_enforces_limit() {
+        let queue = Arc::new(RequestQueue {
+            max_waiting: 1,
+            waiting: StdMutex::new(0),
+        });
+        let _first = QueueWaitGuard::new(queue.clone()).unwrap();
+        assert!(QueueWaitGuard::new(queue).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_wait_observes_signal() {
+        let (tx, rx) = watch::channel(false);
+        let wait = tokio::spawn(async move {
+            let mut rx = rx;
+            wait_for_shutdown(&mut rx).await;
+        });
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

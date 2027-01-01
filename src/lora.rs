@@ -269,6 +269,22 @@ pub async fn ensure_downloaded(lora: &Lora) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// Ensures that a LoRA download has an overall deadline. Dropping the wrapped
+/// future on cancellation also closes its response streams and removes the
+/// staging directory through the existing RAII guards.
+pub async fn ensure_downloaded_with_timeout(
+    lora: &Lora,
+    timeout_duration: Duration,
+) -> Result<PathBuf, String> {
+    match tokio::time::timeout(timeout_duration, ensure_downloaded(lora)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "LoRA download timed out after {} seconds",
+            timeout_duration.as_secs()
+        )),
+    }
+}
+
 fn validate_id(id: &str) -> Result<(), String> {
     if id.trim().is_empty() || id.trim() != id {
         return Err("LoRA id must be a non-empty owner/repo without surrounding whitespace".into());

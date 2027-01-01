@@ -97,9 +97,26 @@ async fn main() -> Result<()> {
             }
         }
     }
+    splash_shutdown.begin_shutdown().await;
     let _ = shutdown_tx.send(true);
-    while let Some(result) = tasks.join_next().await {
-        result??;
+    let drain = async {
+        while let Some(result) = tasks.join_next().await {
+            result??;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    match tokio::time::timeout(splash_shutdown.shutdown_timeout(), drain).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            splash_shutdown.shutdown().await;
+            return Err(error);
+        }
+        Err(_) => {
+            tasks.abort_all();
+            while let Some(result) = tasks.join_next().await {
+                let _ = result;
+            }
+        }
     }
     splash_shutdown.shutdown().await;
     Ok(())
