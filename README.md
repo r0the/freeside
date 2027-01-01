@@ -139,9 +139,12 @@ available for custom deployments.
 The database, Splash command/port, listener and optional tunnel settings are
 rendered from `FREESIDE_DATABASE_URL`, `FREESIDE_SPLASH_COMMAND`,
 `FREESIDE_SPLASH_PORT`, `FREESIDE_LISTEN`, `FREESIDE_TUNNEL_LISTEN` and
-`FREESIDE_TUNNEL_ALLOWED_CIDRS`. Tunnel settings are omitted unless both tunnel
-values are provided. The release script reloads the agent with `bootout` and
-`bootstrap` before restarting it, so a changed plist is actually loaded.
+`FREESIDE_TUNNEL_ALLOWED_CIDRS`. Values not provided through the environment are
+preserved from an existing installed LaunchAgent before falling back to
+defaults, so a deployment keeps machine-specific paths and tunnel settings.
+Tunnel settings are omitted unless both tunnel values are provided. The release
+script reloads the agent with `bootout` and `bootstrap` before restarting it, so
+a changed plist is actually loaded.
 
 ## Development
 

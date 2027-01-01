@@ -18,12 +18,6 @@ launch_agent_path="${FREESIDE_LAUNCH_AGENT_PATH:-${HOME}/Library/LaunchAgents/de
 launch_agent_dir="$(dirname "$launch_agent_path")"
 launch_agent_template="${FREESIDE_LAUNCH_AGENT_TEMPLATE:-${ROOT_DIR}/launchagents/dev.freeside.plist}"
 log_dir="${FREESIDE_LOG_DIR:-${HOME}/Library/Logs/Freeside}"
-database_url="${FREESIDE_DATABASE_URL:-sqlite://${deploy_dir}/freeside.db?mode=rwc}"
-splash_command="${FREESIDE_SPLASH_COMMAND:-${deploy_dir}/splash}"
-splash_port="${FREESIDE_SPLASH_PORT:-8001}"
-listen="${FREESIDE_LISTEN:-127.0.0.1:8000}"
-tunnel_listen="${FREESIDE_TUNNEL_LISTEN:-}"
-tunnel_allowed="${FREESIDE_TUNNEL_ALLOWED_CIDRS:-}"
 
 if [[ -z "$deploy_dir" ]]; then
     printf 'Fehler: FREESIDE_DEPLOY_DIR muss das absolute Zielverzeichnis enthalten.\n' >&2
@@ -53,6 +47,67 @@ if ! command -v python3 >/dev/null 2>&1; then
     printf 'Fehler: python3 wird zum Rendern der LaunchAgent-Vorlage benötigt.\n' >&2
     exit 1
 fi
+
+# Preserve machine-specific values from an existing LaunchAgent unless the
+# corresponding environment variable is explicitly provided.
+existing_env_value() {
+    local key="$1"
+    if [[ ! -f "$launch_agent_path" ]]; then
+        return 0
+    fi
+    python3 - "$launch_agent_path" "$key" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+with Path(sys.argv[1]).open("rb") as handle:
+    plist = plistlib.load(handle)
+environment = plist.get("EnvironmentVariables")
+if not isinstance(environment, dict):
+    raise SystemExit(0)
+value = environment.get(sys.argv[2])
+if isinstance(value, str):
+    sys.stdout.write(value)
+PY
+}
+
+if [[ -n "${FREESIDE_DATABASE_URL:-}" ]]; then
+    database_url="$FREESIDE_DATABASE_URL"
+else
+    database_url="$(existing_env_value FREESIDE_DATABASE_URL)"
+    database_url="${database_url:-sqlite://${deploy_dir}/freeside.db?mode=rwc}"
+fi
+if [[ -n "${FREESIDE_SPLASH_COMMAND:-}" ]]; then
+    splash_command="$FREESIDE_SPLASH_COMMAND"
+else
+    splash_command="$(existing_env_value FREESIDE_SPLASH_COMMAND)"
+    splash_command="${splash_command:-${deploy_dir}/splash}"
+fi
+if [[ -n "${FREESIDE_SPLASH_PORT:-}" ]]; then
+    splash_port="$FREESIDE_SPLASH_PORT"
+else
+    splash_port="$(existing_env_value FREESIDE_SPLASH_PORT)"
+    splash_port="${splash_port:-8001}"
+fi
+if [[ -n "${FREESIDE_LISTEN:-}" ]]; then
+    listen="$FREESIDE_LISTEN"
+else
+    listen="$(existing_env_value FREESIDE_LISTEN)"
+    listen="${listen:-127.0.0.1:8000}"
+fi
+if [[ -n "${FREESIDE_TUNNEL_LISTEN+x}" ]]; then
+    tunnel_listen="$FREESIDE_TUNNEL_LISTEN"
+else
+    tunnel_listen="$(existing_env_value FREESIDE_TUNNEL_LISTEN)"
+fi
+if [[ -n "${FREESIDE_TUNNEL_ALLOWED_CIDRS+x}" ]]; then
+    tunnel_allowed="$FREESIDE_TUNNEL_ALLOWED_CIDRS"
+elif [[ -n "$tunnel_listen" ]]; then
+    tunnel_allowed="$(existing_env_value FREESIDE_TUNNEL_ALLOWED_CIDRS)"
+else
+    tunnel_allowed=""
+fi
+
 if [[ -n "$tunnel_listen" && -z "$tunnel_allowed" ]]; then
     printf 'Fehler: FREESIDE_TUNNEL_ALLOWED_CIDRS ist bei aktiviertem Tunnel erforderlich.\n' >&2
     exit 1
@@ -78,6 +133,7 @@ FREESIDE_RENDER_LISTEN="$listen" \
 FREESIDE_RENDER_LOG_DIR="$log_dir" \
 FREESIDE_RENDER_TUNNEL_LISTEN="$tunnel_listen" \
 FREESIDE_RENDER_TUNNEL_ALLOWED_CIDRS="$tunnel_allowed" \
+FREESIDE_RENDER_EXISTING_PLIST="$launch_agent_path" \
 python3 - "$launch_agent_template" "$agent_temporary" <<'PY'
 import os
 import plistlib
@@ -85,6 +141,15 @@ import sys
 from pathlib import Path
 
 template_path, output_path = sys.argv[1:3]
+existing_path = Path(os.environ["FREESIDE_RENDER_EXISTING_PLIST"])
+existing_environment = {}
+if existing_path.is_file():
+    with existing_path.open("rb") as handle:
+        existing = plistlib.load(handle)
+    environment = existing.get("EnvironmentVariables")
+    if isinstance(environment, dict):
+        existing_environment = environment
+
 with Path(template_path).open("rb") as handle:
     plist = plistlib.load(handle)
 
@@ -114,7 +179,9 @@ def render(value):
 
 
 plist = render(plist)
-environment = plist.get("EnvironmentVariables", {})
+environment = plist.setdefault("EnvironmentVariables", {})
+for key, value in existing_environment.items():
+    environment.setdefault(key, value)
 if not environment.get("FREESIDE_TUNNEL_LISTEN"):
     environment.pop("FREESIDE_TUNNEL_LISTEN", None)
     environment.pop("FREESIDE_TUNNEL_ALLOWED_CIDRS", None)
