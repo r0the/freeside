@@ -743,6 +743,7 @@ impl SplashManager {
             sse_buffer: Vec::new(),
             json_buffer: Vec::new(),
             usage: None,
+            timings: RequestTimings::default(),
         };
         let leased = LeaseStream {
             stream,
@@ -1786,6 +1787,34 @@ async fn stop_child(inner: &mut Inner, config: &SplashConfig) -> Result<()> {
 type UpstreamStream =
     Pin<Box<dyn Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send>>;
 
+#[derive(Default)]
+struct RequestTimings {
+    prefill_tok_per_sec: Option<f64>,
+    decode_tok_per_sec: Option<f64>,
+}
+
+impl RequestTimings {
+    fn capture(&mut self, value: &Value) {
+        let Some(timings) = value.get("timings") else {
+            return;
+        };
+        if let Some(rate) = timings
+            .get("prompt_per_second")
+            .and_then(Value::as_f64)
+            .filter(|rate| rate.is_finite())
+        {
+            self.prefill_tok_per_sec = Some(rate);
+        }
+        if let Some(rate) = timings
+            .get("predicted_per_second")
+            .and_then(Value::as_f64)
+            .filter(|rate| rate.is_finite())
+        {
+            self.decode_tok_per_sec = Some(rate);
+        }
+    }
+}
+
 struct RequestObserver {
     manager: Arc<SplashManager>,
     request_id: u64,
@@ -1797,6 +1826,7 @@ struct RequestObserver {
     sse_buffer: Vec<u8>,
     json_buffer: Vec<u8>,
     usage: Option<(Option<f64>, Option<f64>)>,
+    timings: RequestTimings,
 }
 
 impl RequestObserver {
@@ -1829,25 +1859,25 @@ impl RequestObserver {
             return;
         }
         if let Ok(value) = serde_json::from_str::<Value>(data) {
-            self.capture_usage(&value);
+            self.capture_response(&value);
         }
     }
 
-    fn capture_usage(&mut self, value: &Value) {
-        let Some(usage) = value.get("usage") else {
-            return;
-        };
-        let tokens_in = usage
-            .get("prompt_tokens")
-            .or_else(|| usage.get("input_tokens"))
-            .and_then(Value::as_f64);
-        let tokens_out = usage
-            .get("completion_tokens")
-            .or_else(|| usage.get("output_tokens"))
-            .and_then(Value::as_f64);
-        if tokens_in.is_some() || tokens_out.is_some() {
-            self.usage = Some((tokens_in, tokens_out));
+    fn capture_response(&mut self, value: &Value) {
+        if let Some(usage) = value.get("usage") {
+            let tokens_in = usage
+                .get("prompt_tokens")
+                .or_else(|| usage.get("input_tokens"))
+                .and_then(Value::as_f64);
+            let tokens_out = usage
+                .get("completion_tokens")
+                .or_else(|| usage.get("output_tokens"))
+                .and_then(Value::as_f64);
+            if tokens_in.is_some() || tokens_out.is_some() {
+                self.usage = Some((tokens_in, tokens_out));
+            }
         }
+        self.timings.capture(value);
     }
 
     fn finish(&mut self, aborted: bool, upstream_error: bool) {
@@ -1855,10 +1885,15 @@ impl RequestObserver {
             return;
         }
         self.finished = true;
-        if !self.streaming && !self.json_buffer.is_empty() {
-            if let Ok(value) = serde_json::from_slice::<Value>(&self.json_buffer) {
-                self.capture_usage(&value);
-            }
+        if self.streaming && !self.sse_buffer.is_empty() {
+            let line = std::mem::take(&mut self.sse_buffer);
+            self.process_sse_line(&line);
+        }
+        if !self.streaming
+            && !self.json_buffer.is_empty()
+            && let Ok(value) = serde_json::from_slice::<Value>(&self.json_buffer)
+        {
+            self.capture_response(&value);
         }
         let duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
         let ttft_ms = if self.streaming {
@@ -1867,22 +1902,10 @@ impl RequestObserver {
         } else {
             None
         };
-        let (tokens_in, tokens_out) = self.usage.unwrap_or((None, None));
-        let prefill_tok_per_sec = match (tokens_in, ttft_ms) {
-            (Some(tokens), Some(ttft)) if ttft > 0.0 => {
-                Some((tokens / (ttft / 1000.0) * 100.0).round() / 100.0)
-            }
-            _ => None,
-        };
-        let decode_tok_per_sec = match (tokens_out, ttft_ms) {
-            (Some(tokens), Some(ttft)) if duration_ms > ttft => {
-                Some((tokens / ((duration_ms - ttft) / 1000.0) * 100.0).round() / 100.0)
-            }
-            (Some(tokens), _) if duration_ms > 0.0 => {
-                Some((tokens / (duration_ms / 1000.0) * 100.0).round() / 100.0)
-            }
-            _ => None,
-        };
+        // Use only Splash's native timing rates. Proxy TTFT includes queueing
+        // and the first body byte, and usage.prompt_tokens includes cached tokens.
+        let prefill_tok_per_sec = self.timings.prefill_tok_per_sec;
+        let decode_tok_per_sec = self.timings.decode_tok_per_sec;
         let forced = if aborted {
             Some("aborted".to_string())
         } else if upstream_error {
@@ -2064,6 +2087,26 @@ mod tests {
         drop(first);
         drop(second);
         assert_eq!(max_active.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn captures_native_prefill_and_decode_rates() {
+        let mut timings = RequestTimings::default();
+        timings.capture(&json!({
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 20
+            },
+            "timings": {
+                "prompt_n": 100,
+                "prompt_ms": 1000,
+                "prompt_per_second": 100.0,
+                "cache_n": 900,
+                "predicted_per_second": 40.0
+            }
+        }));
+        assert_eq!(timings.prefill_tok_per_sec, Some(100.0));
+        assert_eq!(timings.decode_tok_per_sec, Some(40.0));
     }
 
     #[test]
