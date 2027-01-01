@@ -369,13 +369,21 @@
       <form id="model-form" class="dialog-body stack-form">
         <p class="eyebrow">Catalog entry</p>
         <h2>Add a model</h2>
-        <label for="model-preset">Preset</label>
-        <select id="model-preset">
-          <option value="">Choose a preset…</option>
-        </select>
         <div class="form-grid">
-          <label for="model-hugging-face-id">Hugging Face ID</label>
-          <input id="model-hugging-face-id" name="huggingFaceId" placeholder="organization/model" required>
+          <label for="model-family">Model</label>
+          <select id="model-family" required>
+            <option value="">Choose a model…</option>
+          </select>
+          <label for="model-format">Format</label>
+          <select id="model-format" required disabled>
+            <option value="">Choose a format…</option>
+          </select>
+          <label for="model-variant">Variant</label>
+          <select id="model-variant" required disabled>
+            <option value="">Choose a variant…</option>
+          </select>
+          <span class="form-label">Hugging Face ID</span>
+          <code id="model-hugging-face-id-display" class="readonly-value">—</code>
           <label for="model-id">Model ID <span class="label-hint">OpenAI API · defaults to Hugging Face ID</span></label>
           <input id="model-id" name="id" placeholder="Optional">
           <label for="model-name">Display name</label>

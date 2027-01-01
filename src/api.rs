@@ -621,30 +621,23 @@ async fn create_model(
     Json(request): Json<CreateModelRequest>,
 ) -> ApiResult<Json<ModelView>> {
     require_role(&pool, &headers, Role::Admin).await?;
-    if request.preset.is_some() && request.hugging_face_id.is_some() {
+    if request.hugging_face_id.is_some() {
         return Err(ApiError::BadRequest(
-            "preset and huggingFaceId are mutually exclusive".to_string(),
+            "huggingFaceId cannot be chosen freely; select a curated preset".to_string(),
         ));
     }
-    let preset = match request.preset.as_deref() {
-        Some(id) => Some(
-            crate::model_presets::preset_by_hugging_face_id(id)
-                .ok_or_else(|| ApiError::BadRequest("Unknown model preset".to_string()))?,
-        ),
-        None => None,
-    };
-    let hugging_face_id = request
-        .hugging_face_id
-        .or_else(|| preset.as_ref().map(|preset| preset.hugging_face_id.clone()))
-        .ok_or_else(|| ApiError::BadRequest("huggingFaceId is required".to_string()))?;
+    let preset_id = request
+        .preset
+        .as_deref()
+        .ok_or_else(|| ApiError::BadRequest("preset is required".to_string()))?;
+    let preset = crate::model_presets::preset_by_hugging_face_id(preset_id)
+        .ok_or_else(|| ApiError::BadRequest("Unknown model preset".to_string()))?;
+    let hugging_face_id = preset.hugging_face_id.clone();
     validate_model_id(&hugging_face_id, "huggingFaceId")?;
     if let Some(id) = &request.id {
         validate_model_id(id, "id")?;
     }
-    let name = request
-        .name
-        .or_else(|| preset.as_ref().map(|preset| preset.name.clone()))
-        .unwrap_or_else(|| hugging_face_id.clone());
+    let name = request.name.unwrap_or_else(|| preset.name.clone());
     validate_name(&name, "name")?;
     if let Some(defaults) = &request.generation_defaults {
         defaults
@@ -717,7 +710,8 @@ async fn model_presets(
     require_role(&pool, &headers, Role::Admin).await?;
     Ok(Json(json!({
         "object": "model.presets",
-        "models": crate::model_presets::curated_models(),
+        "families": crate::model_presets::curated_families(),
+        "models": crate::model_presets::curated_variants(),
     })))
 }
 

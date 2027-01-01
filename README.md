@@ -6,9 +6,11 @@ chat endpoint, and administration APIs for users, API keys, and models.
 
 The web GUI includes live status, per-model and time-range statistics, Splash
 logs, dependency information, chat, user/API-key administration, and full model
-catalog management (add from presets and edit via dialogs, including OpenAI
-model ID, name, generation defaults, LoRA settings, and default
-selection; the Hugging Face ID is fixed after creation; plus
+catalog management (add from curated presets and edit via dialogs, including
+OpenAI model ID, name, generation defaults, LoRA settings, and default
+selection; models can only be added from the curated preset catalog
+(model family → format → variant, ordered by quantization type); the Hugging
+Face ID is fixed after creation; plus
 download and cancel, model switch, LoRA download, tombstone removal, and
 confirmed deletion of weights of removed models). Generation defaults and LoRA
 settings are stored with each model and applied to chat requests.
@@ -86,7 +88,10 @@ hashed with Argon2; API keys and session tokens are stored only as hashes.
 - `/api/admin/users`, `/api/admin/users/{id}/roles`
 - `/api/admin/api-keys`, `/api/admin/api-keys/{id}`
 - `GET /api/admin/catalog`, `GET /api/admin/models/presets`
+  (hierarchical: `families[].formats[].variants[]`, variants ordered by kind)
 - `GET/POST /api/admin/models`, `PATCH/DELETE /api/admin/models/{key}`
+  (`POST` requires `preset` with a curated variant's `huggingFaceId`;
+  arbitrary `huggingFaceId` values are rejected)
 - `PUT /api/admin/models/{key}/default`
 - `POST/DELETE /api/admin/models/{key}/download`, `POST /api/admin/models/{key}/switch`
 - `GET /api/admin/models/{key}/lora`, `POST /api/admin/models/{key}/lora/download`

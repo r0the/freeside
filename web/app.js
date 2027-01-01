@@ -762,8 +762,8 @@ async function loadModels() {
   const [catalogResult, presetResult] = await Promise.allSettled([getCatalog(), getPresets()]);
   if (catalogResult.status === "rejected") throw catalogResult.reason;
   state.catalog = normalizeCatalog(catalogResult.value);
-  state.presets = presetResult.status === "fulfilled" && Array.isArray(presetResult.value?.models)
-    ? presetResult.value.models
+  state.presets = presetResult.status === "fulfilled" && Array.isArray(presetResult.value?.families)
+    ? presetResult.value.families
     : [];
   renderCatalog();
   renderPresets();
@@ -771,15 +771,85 @@ async function loadModels() {
   if (presetResult.status === "rejected" && state.view === "models") setStatus(presetResult.reason.message);
 }
 
-function renderPresets() {
-  const select = byId("model-preset");
-  select.replaceChildren(makeElement("option", "", "Choose a preset…"));
+function presetFamilies() {
+  return Array.isArray(state.presets) ? state.presets : [];
+}
+
+function selectedPresetFamily() {
+  const index = Number(byId("model-family").value);
+  return Number.isInteger(index) && index >= 0 ? presetFamilies()[index] : null;
+}
+
+function selectedPresetFormat() {
+  const family = selectedPresetFamily();
+  const index = Number(byId("model-format").value);
+  return family && Number.isInteger(index) && index >= 0 ? family.formats?.[index] || null : null;
+}
+
+function selectedPresetVariant() {
+  const format = selectedPresetFormat();
+  const index = Number(byId("model-variant").value);
+  return format && Number.isInteger(index) && index >= 0 ? format.variants?.[index] || null : null;
+}
+
+function resetSelect(select, placeholder) {
+  select.replaceChildren(makeElement("option", "", placeholder));
   select.firstChild.value = "";
-  state.presets.forEach((preset, index) => {
-    const option = makeElement("option", "", preset.name || preset.huggingFaceId || `Preset ${index + 1}`);
+  select.value = "";
+  select.disabled = true;
+}
+
+function renderPresets() {
+  const familySelect = byId("model-family");
+  familySelect.replaceChildren(makeElement("option", "", "Choose a model…"));
+  familySelect.firstChild.value = "";
+  presetFamilies().forEach((family, index) => {
+    const option = makeElement("option", "", family.family || `Model ${index + 1}`);
     option.value = String(index);
-    select.append(option);
+    familySelect.append(option);
   });
+  resetSelect(byId("model-format"), "Choose a format…");
+  resetSelect(byId("model-variant"), "Choose a variant…");
+  byId("model-hugging-face-id-display").textContent = "—";
+}
+
+function renderPresetFormats() {
+  const family = selectedPresetFamily();
+  const formatSelect = byId("model-format");
+  formatSelect.replaceChildren(makeElement("option", "", "Choose a format…"));
+  formatSelect.firstChild.value = "";
+  resetSelect(byId("model-variant"), "Choose a variant…");
+  byId("model-hugging-face-id-display").textContent = "—";
+  const formats = family?.formats || [];
+  formats.forEach((format, index) => {
+    const option = makeElement("option", "", format.format || `Format ${index + 1}`);
+    option.value = String(index);
+    formatSelect.append(option);
+  });
+  formatSelect.disabled = formats.length === 0;
+}
+
+function renderPresetVariants() {
+  const format = selectedPresetFormat();
+  const variantSelect = byId("model-variant");
+  variantSelect.replaceChildren(makeElement("option", "", "Choose a variant…"));
+  variantSelect.firstChild.value = "";
+  byId("model-hugging-face-id-display").textContent = "—";
+  const variants = format?.variants || [];
+  let group = null;
+  let groupKind = null;
+  (variants).forEach((variant, index) => {
+    if (variant.kind !== groupKind) {
+      groupKind = variant.kind;
+      group = document.createElement("optgroup");
+      group.label = variant.kind || "Variants";
+      variantSelect.append(group);
+    }
+    const option = makeElement("option", "", variant.label || variant.name || `Variant ${index + 1}`);
+    option.value = String(index);
+    group.append(option);
+  });
+  variantSelect.disabled = variants.length === 0;
 }
 
 function updateChatModelOptions() {
@@ -991,8 +1061,11 @@ function numberOrNull(value) {
 }
 
 function fillModelForm(preset) {
-  if (!preset) return;
-  byId("model-hugging-face-id").value = preset.huggingFaceId || "";
+  if (!preset) {
+    byId("model-hugging-face-id-display").textContent = "—";
+    return;
+  }
+  byId("model-hugging-face-id-display").textContent = preset.huggingFaceId || "—";
   byId("model-name").value = preset.name || "";
   const generation = preset.generationDefaults || {};
   byId("model-temperature").value = generation.temperature ?? "";
@@ -1297,30 +1370,38 @@ byId("removed-model-list").addEventListener("click", (event) => {
   if (button) handleRemovedWeights(button.dataset.key);
 });
 
-byId("model-preset").addEventListener("change", (event) => {
-  if (event.target.value === "") {
-    fillModelForm(null);
-    return;
-  }
-  const index = Number(event.target.value);
-  fillModelForm(Number.isInteger(index) && index >= 0 ? state.presets[index] : null);
+byId("model-family").addEventListener("change", () => {
+  renderPresetFormats();
+  fillModelForm(null);
+});
+
+byId("model-format").addEventListener("change", () => {
+  renderPresetVariants();
+  fillModelForm(null);
+});
+
+byId("model-variant").addEventListener("change", () => {
+  fillModelForm(selectedPresetVariant());
 });
 
 byId("models-add").addEventListener("click", () => {
   byId("model-form").reset();
-  byId("model-preset").value = "";
+  byId("model-family").value = "";
+  renderPresets();
   openDialog(byId("model-add-dialog"));
 });
 
 byId("model-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
+    const preset = selectedPresetVariant();
+    if (!preset) throw new Error("Choose a curated model variant.");
     const parameters = modelParametersFrom("model-");
     const id = byId("model-id").value.trim();
     await request("/api/admin/models", {
       method: "POST",
       body: JSON.stringify({
-        huggingFaceId: byId("model-hugging-face-id").value.trim(),
+        preset: preset.huggingFaceId,
         id: id || undefined,
         name: byId("model-name").value,
         generationDefaults: parameters.generationDefaults,
