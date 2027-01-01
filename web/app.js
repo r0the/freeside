@@ -533,6 +533,11 @@ function isDefaultModel(model) {
   return Boolean(model?.default || model?.is_default || model?.isDefault);
 }
 
+function isActiveModel(model) {
+  // Older backends did not expose the flag; their models are active by default.
+  return model?.active !== false && model?.isActive !== false && model?.is_active !== false;
+}
+
 function addBadge(parent, text, tone = "") {
   if (text === undefined || text === null || text === "") return;
   parent.append(makeElement("span", `badge${tone ? ` badge-${tone}` : ""}`, text));
@@ -1163,7 +1168,9 @@ function renderPresetVariants() {
 function updateChatModelOptions() {
   const list = byId("chat-model-options");
   list.replaceChildren();
-  const models = isAdmin() ? (state.catalog?.models || []) : state.publicModels;
+  const models = isAdmin()
+    ? (state.catalog?.models || []).filter(isActiveModel)
+    : state.publicModels;
   for (const model of models) {
     const values = [model.id, model.name].filter(Boolean);
     for (const value of new Set(values)) {
@@ -1226,6 +1233,7 @@ function renderCatalog() {
     const availability = availabilityInfo(model.availability);
     const badges = makeElement("div", "model-badges");
     if (isDefaultModel(model)) addBadge(badges, "Default", "success");
+    if (!isActiveModel(model)) addBadge(badges, "Inactive", "warning");
     renderAvailability(badges, model.availability);
     if (model.state) addBadge(badges, formatValue(model.state), "warning");
     header.append(identity, badges);
@@ -1248,6 +1256,7 @@ function renderCatalog() {
       actions.append(button);
     };
     addAction("Edit", "edit");
+    addAction(isActiveModel(model) ? "Deactivate" : "Activate", "toggle-active");
     if (!isDefaultModel(model)) addAction("Set default", "default");
     const preparing = ["checking", "downloading", "finalizing", "cancelling"].includes(availability.state);
     if (preparing) addAction("Cancel", "cancel", "button-danger-soft");
@@ -1440,6 +1449,7 @@ function fillEditModelForm(model) {
   byId("edit-model-lora-id").value = lora.id || "";
   byId("edit-model-lora-revision").value = lora.revision || "";
   byId("edit-model-lora-path").value = lora.path || "";
+  byId("edit-model-active").checked = isActiveModel(model);
   byId("edit-model-default").checked = isDefaultModel(model);
 }
 
@@ -1547,7 +1557,12 @@ async function handleModelAction(button) {
     }
 
     const base = `/api/admin/models/${encodeURIComponent(key)}`;
-    if (action === "default") {
+    if (action === "toggle-active") {
+      await request(base, {
+        method: "PATCH",
+        body: JSON.stringify({ active: !isActiveModel(model) }),
+      });
+    } else if (action === "default") {
       await request(`${base}/default`, { method: "PUT", body: "{}" });
     } else if (action === "download") {
       await request(`${base}/download`, { method: "POST" });
@@ -1559,7 +1574,13 @@ async function handleModelAction(button) {
       return;
     }
     await loadModels();
-    setStatus(`Model ${action === "default" ? "default updated" : action === "cancel" ? "download cancelled" : `${action} requested`}`);
+    let status = `${action} requested`;
+    if (action === "default") status = "default updated";
+    if (action === "cancel") status = "download cancelled";
+    if (action === "toggle-active") {
+      status = isActiveModel(model) ? "deactivated" : "activated";
+    }
+    setStatus(`Model ${status}`);
   } catch (error) {
     setStatus(error.message);
   }
@@ -1755,6 +1776,7 @@ byId("model-form").addEventListener("submit", async (event) => {
         generationDefaults: parameters.generationDefaults,
         lora: parameters.lora,
         maxCompletionTokens: parameters.maxCompletionTokens,
+        active: byId("model-active").checked,
         default: byId("model-default").checked,
       }),
     });
@@ -1780,6 +1802,7 @@ byId("model-edit-form").addEventListener("submit", async (event) => {
         generationDefaults: parameters.generationDefaults,
         lora: parameters.lora,
         maxCompletionTokens: parameters.maxCompletionTokens,
+        active: byId("edit-model-active").checked,
         default: byId("edit-model-default").checked,
       }),
     });

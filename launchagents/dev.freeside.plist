@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.freeside</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{{BINARY}}</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>{{DEPLOY_DIR}}</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>StandardOutPath</key>
+	<string>{{LOG_DIR}}/freeside.log</string>
+	<key>StandardErrorPath</key>
+	<string>{{LOG_DIR}}/stderr.log</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>FREESIDE_DATABASE_URL</key>
+		<string>{{DATABASE_URL}}</string>
+		<key>FREESIDE_SPLASH_COMMAND</key>
+		<string>{{SPLASH_COMMAND}}</string>
+		<key>FREESIDE_SPLASH_PORT</key>
+		<string>{{SPLASH_PORT}}</string>
+		<key>FREESIDE_LISTEN</key>
+		<string>{{LISTEN}}</string>
+		<key>FREESIDE_TUNNEL_LISTEN</key>
+		<string>{{TUNNEL_LISTEN}}</string>
+		<key>FREESIDE_TUNNEL_ALLOWED_CIDRS</key>
+		<string>{{TUNNEL_ALLOWED_CIDRS}}</string>
+	</dict>
+</dict>
+</plist>

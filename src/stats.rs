@@ -22,6 +22,19 @@ pub struct StatRecord {
     pub decode_tok_per_sec: Option<f64>,
 }
 
+type StatRow = (
+    i64,
+    Option<String>,
+    String,
+    f64,
+    String,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+);
+
 pub struct Stats {
     pool: SqlitePool,
     records: Mutex<Vec<StatRecord>>,
@@ -34,18 +47,7 @@ impl Stats {
     pub async fn load(pool: SqlitePool) -> Self {
         let now_ms = now_ms();
         let cutoff = now_ms - RETENTION_MS;
-        let rows: Vec<(
-            i64,
-            Option<String>,
-            String,
-            f64,
-            String,
-            Option<f64>,
-            Option<f64>,
-            Option<f64>,
-            Option<f64>,
-            Option<f64>,
-        )> = sqlx::query_as(
+        let rows: Vec<StatRow> = sqlx::query_as(
             "SELECT finished_ms, model_key, model, duration_ms, outcome,
                     tokens_in, tokens_out, ttft_ms, prefill_tok_per_sec, decode_tok_per_sec
              FROM request_stats WHERE finished_ms >= ? ORDER BY finished_ms",
@@ -104,10 +106,10 @@ impl Stats {
                 records.retain(|r| r.finished_ms >= cutoff);
             }
         }
-        if record.outcome == "ok" {
-            if let Ok(mut last) = self.last_generation.lock() {
-                *last = Some(last_generation_from_record(&record));
-            }
+        if record.outcome == "ok"
+            && let Ok(mut last) = self.last_generation.lock()
+        {
+            *last = Some(last_generation_from_record(&record));
         }
         let pool = self.pool.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -155,7 +157,7 @@ impl Stats {
             .collect();
         let (overall_range, from_ms, overall_records): (&str, Option<i64>, Vec<&StatRecord>) =
             if range == "session" {
-                ("session", None, session_records.iter().copied().collect())
+                ("session", None, session_records.to_vec())
             } else {
                 let from_ms = range_start_ms(range);
                 let filtered = records
@@ -164,11 +166,7 @@ impl Stats {
                     .collect();
                 (range, from_ms, filtered)
             };
-        let session = summary_json(
-            "session",
-            None,
-            &session_records.iter().copied().collect::<Vec<_>>(),
-        );
+        let session = summary_json("session", None, &session_records.to_vec());
         let overall = summary_json(overall_range, from_ms, &overall_records);
         let last_generation = self
             .last_generation

@@ -518,33 +518,6 @@ fn remove_empty_dir(dir: &Path) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn removes_selection_and_unlinked_assembly() {
-        let temp = tempfile::tempdir().unwrap();
-        let store_root = temp.path().join("models");
-        let cache_dir = temp.path().join("cache");
-        let pin_dir = temp.path().join("pins");
-        let group = store_root.join("unsloth");
-        let resolved = store_root.join(".resolved/abc123");
-        fs::create_dir_all(&group).unwrap();
-        fs::create_dir_all(&resolved).unwrap();
-        fs::write(resolved.join("model.json"), b"{}").unwrap();
-        let selection = group.join("Model-GGUF:Q4");
-        std::os::unix::fs::symlink(&resolved, &selection).unwrap();
-
-        let removal =
-            remove_model_in(&store_root, &cache_dir, &pin_dir, "unsloth/Model-GGUF:Q4").unwrap();
-        assert!(!selection.exists());
-        assert!(!resolved.exists());
-        assert!(removal.resolved_removed);
-        assert_eq!(removal.snapshots_removed, 0);
-    }
-}
-
 fn resolved_is_linked(store_root: &Path, resolved: &Path) -> bool {
     let Ok(target) = fs::canonicalize(resolved) else {
         return false;
@@ -573,4 +546,31 @@ fn resolved_is_linked(store_root: &Path, resolved: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_selection_and_unlinked_assembly() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_root = temp.path().join("models");
+        let cache_dir = temp.path().join("cache");
+        let pin_dir = temp.path().join("pins");
+        let group = store_root.join("unsloth");
+        let resolved = store_root.join(".resolved/abc123");
+        fs::create_dir_all(&group).unwrap();
+        fs::create_dir_all(&resolved).unwrap();
+        fs::write(resolved.join("model.json"), b"{}").unwrap();
+        let selection = group.join("Model-GGUF:Q4");
+        std::os::unix::fs::symlink(&resolved, &selection).unwrap();
+
+        let removal =
+            remove_model_in(&store_root, &cache_dir, &pin_dir, "unsloth/Model-GGUF:Q4").unwrap();
+        assert!(!selection.exists());
+        assert!(!resolved.exists());
+        assert!(removal.resolved_removed);
+        assert_eq!(removal.snapshots_removed, 0);
+    }
 }

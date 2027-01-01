@@ -11,10 +11,11 @@
 #   --remote NAME              Git remote (default: origin or FREESIDE_REMOTE).
 #   --dry-run                  Show the calculated release without changing files.
 #
-# Defaults target ~/Library/Application Support/Freeside and the dev.freeside
-# LaunchAgent. Override them with FREESIDE_DEPLOY_DIR, FREESIDE_RESTART_COMMAND,
-# FREESIDE_DEPLOY_SCRIPT and FREESIDE_REMOTE. The restart command receives
-# FREESIDE_VERSION, FREESIDE_TAG and FREESIDE_BINARY in its environment.
+# Defaults target ~/Library/Application Support/Freeside and install/reload the
+# dev.freeside LaunchAgent. Override them with FREESIDE_DEPLOY_DIR,
+# FREESIDE_LAUNCH_AGENT_PATH, FREESIDE_RESTART_COMMAND, FREESIDE_DEPLOY_SCRIPT
+# and FREESIDE_REMOTE. The restart command receives FREESIDE_VERSION, FREESIDE_TAG
+# and FREESIDE_BINARY in its environment.
 
 set -euo pipefail
 
@@ -36,7 +37,8 @@ Options:
 
 Defaults: FREESIDE_DEPLOY_DIR=~/Library/Application Support/Freeside and
 the dev.freeside LaunchAgent. Override with FREESIDE_DEPLOY_SCRIPT,
-FREESIDE_DEPLOY_DIR, FREESIDE_RESTART_COMMAND and FREESIDE_REMOTE.
+FREESIDE_DEPLOY_DIR, FREESIDE_LAUNCH_AGENT_PATH, FREESIDE_RESTART_COMMAND
+and FREESIDE_REMOTE.
 EOF
 }
 
@@ -48,7 +50,8 @@ die() {
 bump=""
 deploy_script="${FREESIDE_DEPLOY_SCRIPT:-${ROOT_DIR}/scripts/deploy.sh}"
 deploy_dir="${FREESIDE_DEPLOY_DIR:-${HOME}/Library/Application Support/Freeside}"
-restart_command="${FREESIDE_RESTART_COMMAND:-launchctl kickstart -k \"gui/$(id -u)/dev.freeside\"}"
+launch_agent_path="${FREESIDE_LAUNCH_AGENT_PATH:-${HOME}/Library/LaunchAgents/dev.freeside.plist}"
+restart_command="${FREESIDE_RESTART_COMMAND:-launchctl bootout \"gui/$(id -u)/dev.freeside\" 2>/dev/null || true; launchctl bootstrap \"gui/$(id -u)\" \"${launch_agent_path}\"}"
 remote="${FREESIDE_REMOTE:-origin}"
 dry_run=false
 
@@ -121,6 +124,8 @@ if [[ "$dry_run" == false ]]; then
         die "Deployment-Skript ist nicht ausführbar: $deploy_script"
     [[ "$deploy_dir" == /* ]] || \
         die "Deployment-Ziel muss ein absoluter Pfad sein: $deploy_dir"
+    [[ "$launch_agent_path" == /* ]] || \
+        die "LaunchAgent-Pfad muss ein absoluter Pfad sein: $launch_agent_path"
     [[ -n "$restart_command" ]] || \
         die "Neustart fehlt: --restart-command oder FREESIDE_RESTART_COMMAND angeben."
 fi
@@ -256,7 +261,9 @@ git tag "$tag"
 git push "$remote" main
 git push "$remote" "$tag"
 
-FREESIDE_DEPLOY_DIR="$deploy_dir" "$deploy_script" "$binary" "$new_version"
+FREESIDE_DEPLOY_DIR="$deploy_dir" \
+FREESIDE_LAUNCH_AGENT_PATH="$launch_agent_path" \
+    "$deploy_script" "$binary" "$new_version"
 FREESIDE_VERSION="$new_version" \
 FREESIDE_TAG="$tag" \
 FREESIDE_BINARY="$binary" \

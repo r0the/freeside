@@ -9,9 +9,10 @@ and time-range statistics, Splash logs, a read-only models overview for
 non-admin users, chat, user/API-key administration, and full
 model catalog management (add from curated presets and edit via dialogs, including
 OpenAI model ID, name, generation defaults, LoRA settings, max completion
-tokens, and default selection; models can only be added from the curated preset catalog
-(model family → variant, ordered by quantization type; the format is selected
-automatically when a family has only one format); the Hugging Face ID is fixed
+tokens, active/inactive state, and default selection; models can only be added
+from the curated preset catalog (model family → variant, ordered by quantization
+type; the format is selected automatically when a family has only one format);
+the Hugging Face ID is fixed
 after creation; plus
 download and cancel with repository/file progress, model switch, LoRA download,
 tombstone removal, and
@@ -32,15 +33,16 @@ Each catalog model carries these identifiers:
   `GET /v1/models`.
 - `name`: display name, unique within the catalog.
 
-OpenAI API requests resolve `model` by `id` first, then `name`. Unmatched
-values are rejected; requests without `model` use the default model.
-Administration routes accept `key` as well. The upstream request body always
-carries the internal `key`.
+OpenAI API requests resolve `model` by `id` first, then `name`. Only active
+models are accepted; unmatched values and inactive models are rejected. Requests
+without `model` use the active default model. Administration routes accept
+`key` as well, including for inactive models, so they can be reactivated or
+edited. The upstream request body always carries the internal `key`.
 
 ## Model metadata
 
-`GET /v1/models` returns only locally available models. Each entry contains `id`,
-`object` and `name`, extended with OpenRouter-style metadata when known:
+`GET /v1/models` returns only active, locally available models. Each entry
+contains `id`, `object` and `name`, extended with OpenRouter-style metadata when known:
 
 - `context_length`
 - `architecture`: `modality`, `input_modalities`, `output_modalities`
@@ -50,8 +52,8 @@ carries the internal `key`.
 
 Capabilities come from Splash's `/v1/models` response for the loaded model and
 are cached per catalog model. The read-only `/v1/models` endpoint is available
-to `admin`, `api`, and `chat` principals; it exposes only locally available
-models and their public metadata. `maxCompletionTokens` is an optional per-model
+to `admin`, `api`, and `chat` principals; it exposes only active, locally
+available models and their public metadata. `maxCompletionTokens` is an optional per-model
 catalog setting (editable in the web GUI) and is published as
 `top_provider.max_completion_tokens`. Unknown fields are omitted.
 
@@ -119,6 +121,22 @@ hashed with Argon2; API keys and session tokens are stored only as hashes.
 - `DELETE /api/admin/models/{key}/weights`
 - `GET /health`
 - `GET /api/version` (public package version for the web client)
+
+## LaunchAgent deployment
+
+`scripts/deploy.sh` installs the binary and renders the LaunchAgent template
+`launchagents/dev.freeside.plist`. The template contains placeholders rather than
+machine-specific paths or credentials. The default installation target is
+`~/Library/LaunchAgents/dev.freeside.plist`; `FREESIDE_LAUNCH_AGENT_PATH` can
+override it. `FREESIDE_LAUNCH_AGENT_TEMPLATE` and `FREESIDE_LOG_DIR` are also
+available for custom deployments.
+
+The database, Splash command/port, listener and optional tunnel settings are
+rendered from `FREESIDE_DATABASE_URL`, `FREESIDE_SPLASH_COMMAND`,
+`FREESIDE_SPLASH_PORT`, `FREESIDE_LISTEN`, `FREESIDE_TUNNEL_LISTEN` and
+`FREESIDE_TUNNEL_ALLOWED_CIDRS`. Tunnel settings are omitted unless both tunnel
+values are provided. The release script reloads the agent with `bootout` and
+`bootstrap` before restarting it, so a changed plist is actually loaded.
 
 ## Development
 

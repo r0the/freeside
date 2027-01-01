@@ -27,25 +27,25 @@ pub fn parse_download_observation(line: &str) -> Option<DownloadObservation> {
     }
 
     let text = strip_splash_timestamp(trimmed).trim();
-    if let Some(rest) = text.strip_prefix("Downloading ") {
-        if let Some((repo, tail)) = rest.split_once(": ") {
-            let repo = repo.trim();
-            if repo.is_empty() {
-                return None;
-            }
-            let (done_bytes, total_bytes, percent) = match parse_progress_tail(tail.trim()) {
-                Some((done, total, percent)) => (Some(done.round()), Some(total.round()), percent),
-                None => (None, None, parse_percent(tail)),
-            };
-            return Some(DownloadObservation {
-                repo: Some(repo.to_string()),
-                file: extract_file_name(text),
-                done_bytes,
-                total_bytes,
-                percent,
-                ..Default::default()
-            });
+    if let Some(rest) = text.strip_prefix("Downloading ")
+        && let Some((repo, tail)) = rest.split_once(": ")
+    {
+        let repo = repo.trim();
+        if repo.is_empty() {
+            return None;
         }
+        let (done_bytes, total_bytes, percent) = match parse_progress_tail(tail.trim()) {
+            Some((done, total, percent)) => (Some(done.round()), Some(total.round()), percent),
+            None => (None, None, parse_percent(tail)),
+        };
+        return Some(DownloadObservation {
+            repo: Some(repo.to_string()),
+            file: extract_file_name(text),
+            done_bytes,
+            total_bytes,
+            percent,
+            ..Default::default()
+        });
     }
 
     let file = extract_file_name(text);
@@ -317,7 +317,7 @@ fn extract_file_name(text: &str) -> Option<String> {
 
 fn file_name_only(value: &str) -> String {
     value
-        .rsplit(|character| character == '/' || character == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(value)
         .trim()

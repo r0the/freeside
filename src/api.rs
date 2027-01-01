@@ -132,6 +132,7 @@ struct ModelView {
     hugging_face_id: String,
     name: String,
     default: bool,
+    active: bool,
     generation_defaults: Option<catalog::GenerationDefaults>,
     lora: Option<catalog::Lora>,
     capabilities: Option<catalog::ModelCapabilities>,
@@ -148,6 +149,7 @@ impl ModelView {
             hugging_face_id: info.hugging_face_id,
             name: info.name,
             default: info.is_default,
+            active: info.active,
             generation_defaults: info.generation_defaults,
             lora: info.lora,
             capabilities: info.capabilities,
@@ -174,6 +176,7 @@ struct CreateModelRequest {
     lora: Option<catalog::Lora>,
     max_completion_tokens: Option<u64>,
     default: Option<bool>,
+    active: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +223,7 @@ struct UpdateModelRequest {
     lora: Option<Option<catalog::Lora>>,
     max_completion_tokens: Option<Option<u64>>,
     default: Option<bool>,
+    active: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -629,10 +633,11 @@ where
     models
         .iter()
         .filter(|model| {
-            availability(model)
-                .get("localAvailable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+            model.active
+                && availability(model)
+                    .get("localAvailable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
         })
         .map(public_model_json)
         .collect()
@@ -746,6 +751,7 @@ async fn create_model(
             generation_defaults: request.generation_defaults,
             lora: request.lora,
             max_completion_tokens: request.max_completion_tokens,
+            active: request.active,
         },
         request.default.unwrap_or(false),
     )
@@ -821,6 +827,7 @@ async fn update_model(
     let update = catalog::ModelUpdate {
         id: request.id,
         name: request.name,
+        active: request.active,
         generation_defaults: request.generation_defaults,
         lora: request.lora,
         max_completion_tokens: request.max_completion_tokens,
@@ -1001,13 +1008,13 @@ async fn delete_model_weights(
             removed.key
         )));
     }
-    let active = catalog::list(&pool).await?;
-    if active
+    let catalog_models = catalog::list(&pool).await?;
+    if catalog_models
         .iter()
         .any(|model| model.hugging_face_id == removed.hugging_face_id)
     {
         return Err(ApiError::Conflict(
-            "Weights are still used by an active catalog model".to_string(),
+            "Weights are still used by a catalog model".to_string(),
         ));
     }
     if manager.loaded_model_key().as_deref() == Some(removed.key.as_str())
@@ -1177,6 +1184,14 @@ mod tests {
         assert_eq!(response.0["version"], env!("CARGO_PKG_VERSION"));
     }
 
+    #[test]
+    fn model_requests_accept_active_state() {
+        let create: CreateModelRequest = serde_json::from_str(r#"{"active":false}"#).unwrap();
+        assert_eq!(create.active, Some(false));
+        let update: UpdateModelRequest = serde_json::from_str(r#"{"active":false}"#).unwrap();
+        assert_eq!(update.active, Some(false));
+    }
+
     #[tokio::test]
     async fn router_builds_with_all_routes() {
         let pool = SqlitePoolOptions::new()
@@ -1258,8 +1273,8 @@ mod tests {
     }
 
     #[test]
-    fn public_model_entries_exclude_unavailable_models() {
-        let models = ["available", "missing", "unknown"]
+    fn public_model_entries_exclude_unavailable_and_inactive_models() {
+        let models = ["available", "missing", "unknown", "inactive"]
             .into_iter()
             .map(|id| catalog::ModelInfo {
                 key: id.into(),
@@ -1267,6 +1282,7 @@ mod tests {
                 hugging_face_id: format!("org/{id}"),
                 name: id.into(),
                 is_default: false,
+                active: id != "inactive",
                 generation_defaults: None,
                 lora: None,
                 capabilities: None,
@@ -1278,6 +1294,7 @@ mod tests {
         let entries = public_model_entries(&models, |model| match model.key.as_str() {
             "available" => json!({"state": "available", "localAvailable": true}),
             "missing" => json!({"state": "missing", "localAvailable": false}),
+            "inactive" => json!({"state": "available", "localAvailable": true}),
             _ => json!({"state": "unknown"}),
         });
 
@@ -1293,6 +1310,7 @@ mod tests {
             hugging_face_id: "org/model-GGUF:Q4".into(),
             name: "Model".into(),
             is_default: true,
+            active: true,
             generation_defaults: None,
             lora: None,
             capabilities: Some(catalog::ModelCapabilities {
@@ -1339,6 +1357,7 @@ mod tests {
             hugging_face_id: "org/plain".into(),
             name: "Plain".into(),
             is_default: false,
+            active: true,
             generation_defaults: None,
             lora: None,
             capabilities: None,
