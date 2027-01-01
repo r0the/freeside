@@ -809,7 +809,8 @@ function renderCatalog() {
     const header = makeElement("div", "model-card-header");
     const identity = makeElement("div");
     identity.append(makeElement("h3", "", modelName(model)));
-    identity.append(makeElement("p", "", [model.id, key].filter(Boolean).join(" · ")));
+    identity.append(makeElement("p", "", `Key: ${key}`));
+    if (model.id) identity.append(makeElement("p", "", `Model ID: ${model.id}`));
     const availability = availabilityInfo(model.availability);
     const badges = makeElement("div", "model-badges");
     if (isDefaultModel(model)) addBadge(badges, "Default", "success");
@@ -860,7 +861,10 @@ function renderCatalog() {
     for (const model of catalog.removed) {
       const item = makeElement("div", "removed-model-item");
       item.append(makeElement("h3", "", modelName(model)));
-      item.append(makeElement("p", "", [model.id, modelKey(model), model.deletedAt ? `Removed ${formatDate(model.deletedAt)}` : ""].filter(Boolean).join(" · ")));
+      const details = [`Key: ${modelKey(model)}`];
+      if (model.id) details.push(`Model ID: ${model.id}`);
+      if (model.deletedAt) details.push(`Removed ${formatDate(model.deletedAt)}`);
+      item.append(makeElement("p", "", details.join(" · ")));
       const deleteWeights = makeElement("button", "button button-small button-danger-soft", "Delete weights");
       deleteWeights.type = "button";
       deleteWeights.dataset.action = "weights-removed";
@@ -1002,7 +1006,10 @@ function fillModelForm(preset) {
 }
 
 function fillEditModelForm(model) {
-  byId("edit-model-id").value = model.id || "";
+  const key = modelKey(model);
+  byId("edit-model-key").value = key;
+  byId("edit-model-key-display").textContent = key || "—";
+  byId("edit-model-id-display").textContent = model.id || "—";
   byId("edit-model-name").value = modelName(model);
   byId("edit-model-aliases").value = Array.isArray(model.aliases) ? model.aliases.join(", ") : "";
   const generation = model.generationDefaults || {};
@@ -1337,7 +1344,6 @@ byId("model-edit-form").addEventListener("submit", async (event) => {
     await request(`/api/admin/models/${encodeURIComponent(key)}`, {
       method: "PATCH",
       body: JSON.stringify({
-        id: byId("edit-model-id").value,
         name: byId("edit-model-name").value,
         aliases: parseAliases(byId("edit-model-aliases").value),
         generationDefaults: parameters.generationDefaults,

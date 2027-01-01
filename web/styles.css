@@ -869,6 +869,24 @@ input[type="checkbox"] {
   background: var(--surface-muted);
 }
 
+.form-label {
+  color: var(--ink);
+  font-size: 0.85rem;
+  font-weight: 650;
+}
+
+.readonly-value {
+  display: block;
+  min-height: 42px;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
 .model-card {
   background: var(--surface);
 }

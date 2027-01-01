@@ -410,8 +410,10 @@
         <h2>Edit model</h2>
         <input id="edit-model-key" type="hidden">
         <div class="form-grid">
-          <label for="edit-model-id">Model ID</label>
-          <input id="edit-model-id" name="id" placeholder="organization/model" required>
+          <span class="form-label">Key</span>
+          <code id="edit-model-key-display" class="readonly-value"></code>
+          <span class="form-label">Model ID</span>
+          <code id="edit-model-id-display" class="readonly-value"></code>
           <label for="edit-model-name">Display name</label>
           <input id="edit-model-name" name="name" placeholder="Model name" required>
           <label for="edit-model-aliases">Aliases <span class="label-hint">comma-separated</span></label>

@@ -6,8 +6,9 @@ chat endpoint, and administration APIs for users, API keys, and models.
 
 The web GUI includes live status, per-model and time-range statistics, Splash
 logs, dependency information, chat, user/API-key administration, and full model
-catalog management (add from presets and edit via dialogs, including ID, name,
-aliases, generation defaults, LoRA settings, and default selection; plus
+catalog management (add from presets and edit via dialogs, including name,
+aliases, generation defaults, LoRA settings, and default selection; model ID is
+fixed after creation; plus
 download and cancel, model switch, LoRA download, tombstone removal, and
 confirmed deletion of weights of removed models). Generation defaults and LoRA
 settings are stored with each model and applied to chat requests.

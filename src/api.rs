@@ -209,7 +209,6 @@ struct WeightDeleteRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateModelRequest {
-    id: Option<String>,
     name: Option<String>,
     aliases: Option<Vec<String>>,
     generation_defaults: Option<Option<catalog::GenerationDefaults>>,
@@ -729,7 +728,6 @@ async fn model_presets(
 
 async fn update_model(
     State(pool): State<SqlitePool>,
-    Extension(manager): Extension<Arc<SplashManager>>,
     Path(key): Path<String>,
     headers: HeaderMap,
     Json(request): Json<UpdateModelRequest>,
@@ -742,7 +740,6 @@ async fn update_model(
         .await?
         .ok_or(ApiError::NotFound)?;
     let update = catalog::ModelUpdate {
-        id: request.id,
         name: request.name,
         aliases: request.aliases,
         generation_defaults: request.generation_defaults,
@@ -752,17 +749,6 @@ async fn update_model(
         return Err(ApiError::BadRequest(
             "At least one field is required".to_string(),
         ));
-    }
-    if let Some(id) = &update.id {
-        validate_model_id(id)?;
-        if id != &current.id
-            && (manager.loaded_model_key().as_deref() == Some(resolved.as_str())
-                || manager.is_download_active(&resolved))
-        {
-            return Err(ApiError::Conflict(
-                "Model ID cannot change while the model is loaded or downloading".to_string(),
-            ));
-        }
     }
     if let Some(name) = &update.name {
         validate_name(name, "name")?;

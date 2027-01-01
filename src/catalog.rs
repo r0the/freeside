@@ -108,7 +108,6 @@ pub struct ModelInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelUpdate {
-    pub id: Option<String>,
     pub name: Option<String>,
     pub aliases: Option<Vec<String>>,
     pub generation_defaults: Option<Option<GenerationDefaults>>,
@@ -117,19 +116,13 @@ pub struct ModelUpdate {
 
 impl ModelUpdate {
     pub fn is_empty(&self) -> bool {
-        self.id.is_none()
-            && self.name.is_none()
+        self.name.is_none()
             && self.aliases.is_none()
             && self.generation_defaults.is_none()
             && self.lora.is_none()
     }
 
     fn validate(&self) -> Result<()> {
-        if let Some(id) = &self.id
-            && (id.trim().is_empty() || id.trim() != id)
-        {
-            bail!("id must be a non-empty value without surrounding whitespace");
-        }
         if let Some(name) = &self.name
             && (name.trim().is_empty() || name.trim() != name)
         {
@@ -455,13 +448,6 @@ pub async fn update(
     };
 
     let mut transaction = pool.begin().await?;
-    if let Some(id) = &update.id {
-        sqlx::query("UPDATE models SET id = ? WHERE key = ?")
-            .bind(id)
-            .bind(key)
-            .execute(&mut *transaction)
-            .await?;
-    }
     if let Some(name) = &update.name {
         sqlx::query("UPDATE models SET name = ? WHERE key = ?")
             .bind(name)
@@ -759,7 +745,6 @@ mod tests {
             &pool,
             &created.key,
             ModelUpdate {
-                id: Some("org/other".into()),
                 name: Some("Edited".into()),
                 aliases: Some(vec!["edited".into()]),
                 generation_defaults: Some(Some(GenerationDefaults {
@@ -776,7 +761,7 @@ mod tests {
         )
         .await?
         .unwrap();
-        assert_eq!(updated.id, "org/other");
+        assert_eq!(updated.id, created.id);
         assert_eq!(updated.name, "Edited");
         assert_eq!(updated.aliases, vec!["edited"]);
         assert_eq!(
