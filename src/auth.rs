@@ -1,6 +1,8 @@
 use std::{
+    collections::HashMap,
     str::FromStr,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, anyhow};
@@ -55,6 +57,73 @@ impl FromStr for Role {
             _ => Err(format!("unknown role: {value}")),
         }
     }
+}
+
+const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 5;
+const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Tracks failed login attempts per username for a short time window.
+#[derive(Debug, Default)]
+pub struct LoginRateLimiter {
+    failures: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_limited(&self, username: &str) -> bool {
+        let now = Instant::now();
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (limited, remove) = match failures.get_mut(username) {
+            Some(attempts) => {
+                attempts.retain(|attempt| now.duration_since(*attempt) < LOGIN_RATE_LIMIT_WINDOW);
+                (
+                    attempts.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES,
+                    attempts.is_empty(),
+                )
+            }
+            None => (false, false),
+        };
+        if remove {
+            failures.remove(username);
+        }
+        limited
+    }
+
+    pub fn record_failure(&self, username: &str) {
+        let now = Instant::now();
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let attempts = failures.entry(username.to_string()).or_default();
+        attempts.retain(|attempt| now.duration_since(*attempt) < LOGIN_RATE_LIMIT_WINDOW);
+        if attempts.len() < LOGIN_RATE_LIMIT_MAX_FAILURES {
+            attempts.push(now);
+        }
+    }
+
+    pub fn reset(&self, username: &str) {
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        failures.remove(username);
+    }
+}
+
+/// A valid Argon2 hash used to keep unknown-user logins on the same
+/// verification path as known users with a wrong password.
+pub fn dummy_password_hash() -> &'static str {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    DUMMY_HASH.get_or_init(|| {
+        hash_password(&random_token()).expect("failed to create dummy password hash")
+    })
 }
 
 pub fn hash_password(password: &str) -> Result<String> {
@@ -236,6 +305,27 @@ mod tests {
         let encoded = hash_password("correct horse battery staple")?;
         assert!(verify_password("correct horse battery staple", &encoded)?);
         assert!(!verify_password("wrong password", &encoded)?);
+        Ok(())
+    }
+
+    #[test]
+    fn login_rate_limiter_limits_and_resets_failures() {
+        let limiter = LoginRateLimiter::new();
+        for _ in 0..LOGIN_RATE_LIMIT_MAX_FAILURES {
+            limiter.record_failure("alice");
+        }
+        assert!(limiter.is_limited("alice"));
+        assert!(!limiter.is_limited("bob"));
+        limiter.reset("alice");
+        assert!(!limiter.is_limited("alice"));
+    }
+
+    #[test]
+    fn dummy_password_hash_supports_the_verification_path() -> Result<()> {
+        assert!(!verify_password(
+            "not-the-dummy-password",
+            dummy_password_hash()
+        )?);
         Ok(())
     }
 

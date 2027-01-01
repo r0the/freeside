@@ -81,7 +81,12 @@ if [[ -n "${FREESIDE_SPLASH_COMMAND:-}" ]]; then
     splash_command="$FREESIDE_SPLASH_COMMAND"
 else
     splash_command="$(existing_env_value FREESIDE_SPLASH_COMMAND)"
-    splash_command="${splash_command:-${deploy_dir}/splash}"
+    # Older deployments pointed at a bundled engine. Use the installed
+    # command instead unless the operator explicitly configured a path.
+    if [[ "$splash_command" == "${deploy_dir}/splash" ]]; then
+        splash_command="splash"
+    fi
+    splash_command="${splash_command:-splash}"
 fi
 if [[ -n "${FREESIDE_SPLASH_PORT:-}" ]]; then
     splash_port="$FREESIDE_SPLASH_PORT"

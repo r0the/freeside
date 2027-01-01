@@ -88,6 +88,9 @@ pub fn remove_model_in(
     }
 
     let resolved = fs::canonicalize(&selection_path).ok();
+    if let Some(resolved) = &resolved {
+        validate_resolved_target(store_root, resolved)?;
+    }
     if let Some(resolved) = &resolved
         && assembly_is_held(resolved)
     {
@@ -215,6 +218,22 @@ pub fn remove_model_in(
         bytes_freed,
         resolved_removed,
     })
+}
+
+/// Only assemblies directly below the store's canonical `.resolved`
+/// directory may be removed recursively. In particular, a selection symlink
+/// must never turn an external directory into a deletion target.
+fn validate_resolved_target(store_root: &Path, resolved: &Path) -> Result<()> {
+    let store_root = fs::canonicalize(store_root).context("cannot resolve model store")?;
+    let resolved_root = fs::canonicalize(store_root.join(".resolved"))
+        .context("cannot resolve Splash .resolved directory")?;
+    if resolved_root == store_root || !resolved_root.starts_with(&store_root) {
+        bail!("refusing to remove an assembly outside the model store's .resolved directory");
+    }
+    if resolved.parent() != Some(resolved_root.as_path()) || !resolved.is_dir() {
+        bail!("refusing to remove an assembly outside the model store's .resolved directory");
+    }
+    Ok(())
 }
 
 fn validate_model_id(model_id: &str) -> Result<()> {
@@ -572,5 +591,60 @@ mod tests {
         assert!(!resolved.exists());
         assert!(removal.resolved_removed);
         assert_eq!(removal.snapshots_removed, 0);
+    }
+
+    #[test]
+    fn refuses_external_resolved_assembly() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_root = temp.path().join("models");
+        let cache_dir = temp.path().join("cache");
+        let pin_dir = temp.path().join("pins");
+        let group = store_root.join("unsloth");
+        let external = temp.path().join("external-assembly");
+        fs::create_dir_all(&group).unwrap();
+        fs::create_dir_all(store_root.join(".resolved")).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("model.json"), b"{}").unwrap();
+        fs::write(external.join("keep-me"), b"do not delete").unwrap();
+        let selection = group.join("Model-GGUF:Q4");
+        std::os::unix::fs::symlink(&external, &selection).unwrap();
+
+        let result = remove_model_in(&store_root, &cache_dir, &pin_dir, "unsloth/Model-GGUF:Q4");
+        assert!(result.is_err());
+        assert!(
+            fs::symlink_metadata(&selection)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(external.join("keep-me").exists());
+    }
+
+    #[test]
+    fn refuses_a_resolved_directory_symlink_outside_the_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_root = temp.path().join("models");
+        let cache_dir = temp.path().join("cache");
+        let pin_dir = temp.path().join("pins");
+        let group = store_root.join("unsloth");
+        let external_root = temp.path().join("external-resolved");
+        let external = external_root.join("assembly");
+        fs::create_dir_all(&group).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("model.json"), b"{}").unwrap();
+        fs::write(external.join("keep-me"), b"do not delete").unwrap();
+        std::os::unix::fs::symlink(&external_root, store_root.join(".resolved")).unwrap();
+        let selection = group.join("Model-GGUF:Q4");
+        std::os::unix::fs::symlink(store_root.join(".resolved/assembly"), &selection).unwrap();
+
+        let result = remove_model_in(&store_root, &cache_dir, &pin_dir, "unsloth/Model-GGUF:Q4");
+        assert!(result.is_err());
+        assert!(
+            fs::symlink_metadata(&selection)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(external.join("keep-me").exists());
     }
 }

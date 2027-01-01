@@ -28,8 +28,8 @@ Ein Deployment wird nur durchgeführt, wenn der Nutzer dies ausdrücklich verlan
    ```
 
    Das Build-Skript führt `cargo fmt --check`, `cargo test` und
-   `cargo build --release --bins` aus. Das zu deployende Binary ist
-   `target/release/freeside`.
+   `cargo build --release --bin freeside` aus. Splash wird nicht mitgeliefert;
+   das zu deployende Binary ist `target/release/freeside`.
 4. Den Tag `vMAJOR.MINOR.PATCH` auf dem zugehörigen `main`-Commit erstellen.
 5. `main` und den neuen Tag pushen.
 6. Das Binary lokal mit dem Deployment-Skript deployen und den Server neu starten.

@@ -718,7 +718,9 @@ impl SplashManager {
                 return;
             }
         };
-        let mut command = Command::new(&self.config.command);
+        let mut command = Command::new(crate::dependencies::resolve_splash_command(
+            &self.config.command,
+        ));
         command
             .arg("serve")
             .arg("--model")
@@ -1420,7 +1422,9 @@ impl SplashManager {
                 bail!(message);
             }
         };
-        let mut command = Command::new(&self.config.command);
+        let mut command = Command::new(crate::dependencies::resolve_splash_command(
+            &self.config.command,
+        ));
         command
             .arg("serve")
             .arg("--offline")

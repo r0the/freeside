@@ -1,17 +1,32 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::catalog;
 
-static SPLASH_VERSION: OnceLock<Option<String>> = OnceLock::new();
+pub const MIN_SUPPORTED_SPLASH_VERSION: &str = "1.9.3";
 
 pub async fn report(pool: &SqlitePool, splash_command: &str) -> Value {
     let models = catalog::list(pool).await.unwrap_or_default();
     let version = splash_version(splash_command).await;
+    let supported = version.as_deref().is_some_and(version_supported);
+    let warning = match version.as_deref() {
+        Some(_) if supported => None,
+        Some(version) => Some(format!(
+            "Splash {version} is not supported; a version greater than {MIN_SUPPORTED_SPLASH_VERSION} is required"
+        )),
+        None => Some(format!(
+            "Splash executable or version could not be determined; install Splash greater than {MIN_SUPPORTED_SPLASH_VERSION} on PATH or in Homebrew"
+        )),
+    };
+    let source = if splash_command == "splash" {
+        "system"
+    } else {
+        "configured"
+    };
     let entries: Vec<Value> = models
         .into_iter()
         .map(|model| {
@@ -28,39 +43,109 @@ pub async fn report(pool: &SqlitePool, splash_command: &str) -> Value {
     json!({
         "splash": {
             "version": version,
-            "source": "configured",
-            "supported": true,
-            "warning": null,
+            "source": source,
+            "supported": supported,
+            "warning": warning,
         },
         "models": entries,
     })
 }
 
+/// Resolves a bare command through PATH and the standard Homebrew/user bin
+/// directories. LaunchAgents often have a minimal PATH, so the explicit
+/// fallbacks keep an installed Homebrew Splash reachable.
+pub fn resolve_splash_command(command: &str) -> String {
+    if command.is_empty() || command.contains('/') {
+        return command.to_string();
+    }
+    let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    directories.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        directories.push(PathBuf::from(home).join(".local/bin"));
+    }
+    for directory in directories {
+        let candidate = directory.join(command);
+        if is_executable(&candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    command.to_string()
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Whether a Splash version is newer than the minimum supported version.
+pub fn version_supported(version: &str) -> bool {
+    parse_version(version).is_some_and(|version| version > (1, 9, 3))
+}
+
+fn parse_version(version: &str) -> Option<(u32, u32, u32)> {
+    let version = version.trim();
+    let version = version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version);
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut parts = core.split('.');
+    let major = parts.next()?.trim().parse().ok()?;
+    let minor = parts.next()?.trim().parse().ok()?;
+    let patch = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn version_from_output(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        line.split_whitespace().find_map(|token| {
+            let token = token.trim_matches(|character: char| {
+                !character.is_ascii_alphanumeric()
+                    && !matches!(character, '.' | '-' | '+' | 'v' | 'V')
+            });
+            let start = token.find(|character: char| character.is_ascii_digit())?;
+            let candidate = &token[start..];
+            parse_version(candidate)
+                .is_some()
+                .then(|| candidate.to_string())
+        })
+    })
+}
+
+fn splash_version_sync(command: &str) -> Result<String> {
+    let command = resolve_splash_command(command);
+    let output = std::process::Command::new(&command)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("could not execute Splash command '{command}'"))?;
+    if !output.status.success() {
+        bail!("Splash version command failed for '{command}'");
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    version_from_output(&text).context("could not parse Splash version output")
+}
+
 async fn splash_version(command: &str) -> Option<String> {
     let command = command.to_string();
-    tokio::task::spawn_blocking(move || {
-        SPLASH_VERSION
-            .get_or_init(|| {
-                let output = std::process::Command::new(&command)
-                    .arg("--version")
-                    .output()
-                    .ok()?;
-                if !output.status.success() {
-                    return None;
-                }
-                let text = String::from_utf8_lossy(&output.stdout);
-                let line = text.lines().next()?.trim();
-                if line.is_empty() {
-                    None
-                } else {
-                    Some(line.to_string())
-                }
-            })
-            .clone()
-    })
-    .await
-    .ok()
-    .flatten()
+    tokio::task::spawn_blocking(move || splash_version_sync(&command))
+        .await
+        .ok()
+        .and_then(Result::ok)
 }
 
 /// Checks whether the given `owner/repo[:variant]` model is fully present in
@@ -263,6 +348,62 @@ fn cache_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splash_version_must_be_greater_than_the_minimum() {
+        assert!(!version_supported("1.8.9"));
+        assert!(!version_supported("1.9.3"));
+        assert!(version_supported("1.9.4"));
+        assert!(version_supported("1.10.0"));
+        assert!(version_supported("2.0.0"));
+        assert!(!version_supported("unknown"));
+        assert!(!version_supported(""));
+    }
+
+    #[test]
+    fn splash_version_output_is_extracted() {
+        assert_eq!(version_from_output("splash 1.10.0"), Some("1.10.0".into()));
+        assert_eq!(
+            version_from_output("Splash version=v1.9.4"),
+            Some("1.9.4".into())
+        );
+        assert_eq!(version_from_output("no version"), None);
+    }
+
+    #[tokio::test]
+    async fn report_checks_the_installed_splash_version() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        use std::os::unix::fs::PermissionsExt;
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::init(&pool).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let command = dir.path().join("splash");
+        fs::write(&command, "#!/bin/sh\necho 'splash 1.9.3'\n").unwrap();
+        let mut permissions = fs::metadata(&command).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&command, permissions).unwrap();
+
+        let old = report(&pool, command.to_str().unwrap()).await;
+        assert_eq!(old["splash"]["version"], "1.9.3");
+        assert_eq!(old["splash"]["supported"], false);
+        assert!(
+            old["splash"]["warning"]
+                .as_str()
+                .unwrap()
+                .contains("greater than 1.9.3")
+        );
+
+        fs::write(&command, "#!/bin/sh\necho 'splash 1.9.4'\n").unwrap();
+        let new = report(&pool, command.to_str().unwrap()).await;
+        assert_eq!(new["splash"]["version"], "1.9.4");
+        assert_eq!(new["splash"]["supported"], true);
+        assert!(new["splash"]["warning"].is_null());
+    }
 
     #[test]
     fn rejects_incomplete_model_ids() {

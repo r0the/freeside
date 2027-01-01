@@ -94,8 +94,13 @@ Other configuration variables:
 The optional tunnel listener serves the same application to clients whose source address
 matches the configured CIDR allowlist. The local listener remains on loopback.
 
-Splash is started on loopback with an internal random API key. The key is passed to the
-child process and is not persisted in the repository or database.
+Splash is an external runtime dependency and is not included in the Freeside
+release build. Install a version greater than `1.9.3` separately, for example
+with Homebrew, and make its `splash` executable available through `PATH`.
+Homebrew locations (`/opt/homebrew/bin` and `/usr/local/bin`) and `~/.local/bin`
+are also searched when the LaunchAgent has a minimal `PATH`. Splash is started
+on loopback with an internal random API key. The key is passed to the child
+process and is not persisted in the repository or database.
 
 ## Roles
 
@@ -151,8 +156,9 @@ a changed plist is actually loaded.
 ```sh
 cargo fmt --check
 cargo test
-cargo build --bins
+cargo build --bin freeside
 ```
 
-`src/bin/fake_splash.rs` is a controllable upstream test double for local integration
-testing.
+The release build intentionally builds only `freeside`; Splash is not bundled.
+`src/bin/fake_splash.rs` remains a controllable upstream test double for local
+integration testing and is not part of the release build.

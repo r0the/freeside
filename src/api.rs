@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::{
-    auth::{self, Principal, Role},
+    auth::{self, LoginRateLimiter, Principal, Role},
     catalog,
     splash::{self, SplashManager},
 };
@@ -21,6 +21,7 @@ use crate::{
 #[derive(Debug)]
 enum ApiError {
     Unauthorized,
+    TooManyRequests,
     Forbidden,
     BadRequest(String),
     NotFound,
@@ -35,6 +36,7 @@ impl ApiError {
     fn status_code(&self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
@@ -49,6 +51,7 @@ impl ApiError {
     fn code(&self) -> &'static str {
         match self {
             Self::Unauthorized => "unauthorized",
+            Self::TooManyRequests => "too_many_requests",
             Self::Forbidden => "forbidden",
             Self::BadRequest(_) => "bad_request",
             Self::NotFound => "not_found",
@@ -63,6 +66,7 @@ impl ApiError {
     fn message(&self) -> String {
         match self {
             Self::Unauthorized => "Authentication required".to_string(),
+            Self::TooManyRequests => "Too many login attempts".to_string(),
             Self::Forbidden => "Role permission denied".to_string(),
             Self::BadRequest(message) => message.clone(),
             Self::NotFound => "Resource not found".to_string(),
@@ -271,6 +275,7 @@ async fn app_version() -> Json<Value> {
 }
 
 pub fn router(pool: SqlitePool, splash: Arc<SplashManager>) -> Router {
+    let login_rate_limiter = Arc::new(LoginRateLimiter::new());
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/version", get(app_version))
@@ -314,6 +319,7 @@ pub fn router(pool: SqlitePool, splash: Arc<SplashManager>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/api/chat", post(gui_chat))
         .layer(Extension(splash))
+        .layer(Extension(login_rate_limiter))
         .with_state(pool)
 }
 
@@ -333,21 +339,34 @@ async fn require_role(
 
 async fn login(
     State(pool): State<SqlitePool>,
+    Extension(rate_limiter): Extension<Arc<LoginRateLimiter>>,
     Json(request): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
-    let row = sqlx::query_as::<_, (i64, String, String)>(
+    if rate_limiter.is_limited(&request.username) {
+        return Err(ApiError::TooManyRequests);
+    }
+
+    let user = sqlx::query_as::<_, (i64, String, String)>(
         "SELECT id, username, password_hash FROM users WHERE username = ?",
     )
     .bind(&request.username)
     .fetch_optional(&pool)
     .await?;
-    let Some((id, username, password_hash)) = row else {
-        return Err(ApiError::Unauthorized);
+    let password_hash = match user.as_ref() {
+        Some((_, _, hash)) => hash.as_str(),
+        None => auth::dummy_password_hash(),
     };
-    if !auth::verify_password(&request.password, &password_hash)? {
+    // Unknown users must perform the same Argon2 work as known users with a
+    // wrong password. Malformed stored hashes are failures too, never a
+    // reason to reveal whether the username exists.
+    let password_valid = auth::verify_password(&request.password, password_hash).unwrap_or(false);
+    if user.is_none() || !password_valid {
+        rate_limiter.record_failure(&request.username);
         return Err(ApiError::Unauthorized);
     }
+    rate_limiter.reset(&request.username);
 
+    let (id, username, _) = user.expect("a known user has a valid password");
     let roles = auth::user_roles(&pool, id).await?;
     let token = auth::random_token();
     let expires_at = auth::unix_time()? + 28_800;
@@ -1228,6 +1247,79 @@ mod tests {
     async fn app_version_returns_package_version() {
         let response = app_version().await;
         assert_eq!(response.0["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn login_failures_are_uniform_for_unknown_and_known_users() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::init(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (username, password_hash) VALUES (?, ?)")
+            .bind("alice")
+            .bind(auth::hash_password("correct horse battery staple").unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let limiter = Arc::new(LoginRateLimiter::new());
+
+        let unknown = login(
+            State(pool.clone()),
+            Extension(limiter.clone()),
+            Json(LoginRequest {
+                username: "missing".into(),
+                password: "wrong password".into(),
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        let wrong_password = login(
+            State(pool),
+            Extension(limiter),
+            Json(LoginRequest {
+                username: "alice".into(),
+                password: "wrong password".into(),
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+
+        assert_eq!(unknown.status_code(), wrong_password.status_code());
+        assert_eq!(unknown.code(), wrong_password.code());
+        assert_eq!(unknown.message(), wrong_password.message());
+        assert_eq!(unknown.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_returns_too_many_requests() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::init(&pool).await.unwrap();
+        let limiter = Arc::new(LoginRateLimiter::new());
+        for _ in 0..5 {
+            limiter.record_failure("alice");
+        }
+
+        let error = login(
+            State(pool),
+            Extension(limiter),
+            Json(LoginRequest {
+                username: "alice".into(),
+                password: "wrong password".into(),
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.status_code(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.code(), "too_many_requests");
     }
 
     #[test]

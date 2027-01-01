@@ -8,7 +8,8 @@ cd "$ROOT_DIR"
 
 cargo fmt --check
 cargo test
-cargo build --release --bins
+# Splash is an external runtime dependency, not a release binary.
+cargo build --release --bin freeside
 
 binary="${ROOT_DIR}/target/release/freeside"
 if [[ ! -x "$binary" ]]; then
