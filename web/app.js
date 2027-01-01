@@ -640,11 +640,11 @@ function makeQueryPrefill(request) {
     return container;
   }
   if (request.prefillStage === "decoding") {
-    const track = makeElement("div", "download-progress-track prefill-bar");
-    const bar = makeElement("div", "download-progress-bar");
-    bar.style.width = "100%";
-    track.append(bar);
-    container.append(track, makeElement("small", "prefill-meta", `Decoding${request.ttftMs != null ? ` · TTFT ${formatDuration(request.ttftMs)}` : ""}`));
+    container.append(makeElement("small", "prefill-meta", `Decoding${request.ttftMs != null ? ` · TTFT ${formatDuration(request.ttftMs)}` : ""}`));
+    return container;
+  }
+  if (request.prefillStage !== "prefilling") {
+    container.textContent = "—";
     return container;
   }
 

@@ -221,6 +221,8 @@ struct ActiveRequest {
     started: Instant,
     acquired: bool,
     streaming: bool,
+    prefill_stage: String,
+    ttft_ms: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -1289,6 +1291,13 @@ impl SplashManager {
                 started,
                 acquired: false,
                 streaming,
+                prefill_stage: if streaming {
+                    "prefilling"
+                } else {
+                    "not_streaming"
+                }
+                .to_string(),
+                ttft_ms: None,
             },
         );
         Ok((id, started))
@@ -1298,6 +1307,17 @@ impl SplashManager {
         let mut status = lock(&self.status);
         if let Some(request) = status.active.get_mut(&id) {
             request.acquired = true;
+        }
+    }
+
+    fn mark_decoding(&self, id: u64, ttft_ms: f64) {
+        let mut status = lock(&self.status);
+        if let Some(request) = status.active.get_mut(&id)
+            && request.streaming
+            && request.prefill_stage == "prefilling"
+        {
+            request.prefill_stage = "decoding".to_string();
+            request.ttft_ms = Some(ttft_ms);
         }
     }
 
@@ -1595,6 +1615,8 @@ impl SplashManager {
                         "tokensIn": null,
                         "cachedTokens": null,
                         "streaming": request.streaming,
+                        "ttftMs": request.ttft_ms,
+                        "prefillStage": request.prefill_stage,
                         "effort": null,
                     })
                 })
@@ -2401,7 +2423,12 @@ struct RequestObserver {
 impl RequestObserver {
     fn push_chunk(&mut self, chunk: &[u8]) {
         if self.first_byte_at.is_none() && !chunk.is_empty() {
-            self.first_byte_at = Some(Instant::now());
+            let first_byte_at = Instant::now();
+            self.first_byte_at = Some(first_byte_at);
+            if self.streaming {
+                let ttft_ms = first_byte_at.duration_since(self.started).as_secs_f64() * 1000.0;
+                self.manager.mark_decoding(self.request_id, ttft_ms);
+            }
         }
         if self.streaming {
             self.sse_buffer.extend_from_slice(chunk);
@@ -2727,6 +2754,57 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_stream_byte_marks_prefill_as_decoding() {
+        let pool = repair_pool().await;
+        let stats = Arc::new(crate::stats::Stats::load(pool.clone()).await);
+        let manager = Arc::new(SplashManager::new(
+            pool,
+            SplashConfig {
+                command: "unused".into(),
+                port: 18001,
+                api_key: "test-key".into(),
+                start_timeout: std::time::Duration::from_secs(1),
+                shutdown_timeout: std::time::Duration::from_secs(1),
+                request_timeout: std::time::Duration::from_secs(5),
+                queue_timeout: std::time::Duration::from_secs(1),
+                download_timeout: std::time::Duration::from_secs(5),
+                max_concurrent_requests: 4,
+                max_queued_requests: 32,
+            },
+            stats,
+        ));
+        let model = catalog::Model {
+            key: "model-1".into(),
+            hugging_face_id: "org/model".into(),
+            name: "Model".into(),
+        };
+        let (id, started) = manager
+            .begin_request(&model, "/v1/chat/completions".into(), true)
+            .unwrap();
+        lock(&manager.status).active.get_mut(&id).unwrap().acquired = true;
+        let mut observer = RequestObserver {
+            manager: manager.clone(),
+            request_id: id,
+            status_code: StatusCode::OK,
+            started,
+            streaming: true,
+            first_byte_at: None,
+            finished: false,
+            sse_buffer: Vec::new(),
+            json_buffer: Vec::new(),
+            usage: None,
+            timings: RequestTimings::default(),
+        };
+
+        observer.push_chunk(b"data: {\"choices\":[]}\n");
+
+        let snapshot = manager.status_snapshot("session").await;
+        let request = &snapshot["proxy"]["active"][0];
+        assert_eq!(request["prefillStage"], "decoding");
+        assert!(request["ttftMs"].is_number());
     }
 
     #[test]
