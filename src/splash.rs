@@ -1,11 +1,12 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    env,
+    env, fs,
+    path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
     sync::{Arc, Mutex as StdMutex},
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Result, bail};
@@ -1250,6 +1251,184 @@ fn map_splash_reasoning(reasoning: &Value) -> Option<catalog::ReasoningCapabilit
     })
 }
 
+/// Fills missing capabilities of all catalog models from Splash's installed
+/// model store without loading any model. Existing values are kept; only
+/// missing parts are added.
+pub async fn repair_missing_capabilities(pool: &SqlitePool) -> Result<usize> {
+    let Some(root) = splash_models_root() else {
+        return Ok(0);
+    };
+    repair_missing_capabilities_in(pool, &root).await
+}
+
+async fn repair_missing_capabilities_in(pool: &SqlitePool, root: &Path) -> Result<usize> {
+    if !root.is_dir() {
+        return Ok(0);
+    }
+    let models = catalog::list(pool).await?;
+    let mut repaired = 0;
+    for model in models {
+        let existing = model.capabilities.clone().unwrap_or_default();
+        if existing.context_length.is_some()
+            && existing.input_modalities.is_some()
+            && existing.reasoning.is_some()
+        {
+            continue;
+        }
+        let Some(observed) = capabilities_from_splash_store(root, &model.hugging_face_id) else {
+            continue;
+        };
+        let mut merged = existing.clone();
+        if merged.context_length.is_none() {
+            merged.context_length = observed.context_length;
+        }
+        if merged.input_modalities.is_none() {
+            merged.input_modalities = observed.input_modalities;
+        }
+        if merged.reasoning.is_none() {
+            merged.reasoning = observed.reasoning;
+        }
+        if merged != existing {
+            catalog::set_capabilities(pool, &model.key, &merged).await?;
+            repaired += 1;
+        }
+    }
+    Ok(repaired)
+}
+
+/// Resolves the model store Splash uses: `FREESIDE_SPLASH_MODELS_DIR`, else
+/// `SPLASH_DATA_DIR/models`, else `~/Library/Application Support/Splash/models`.
+fn splash_models_root() -> Option<PathBuf> {
+    if let Some(value) = env::var_os("FREESIDE_SPLASH_MODELS_DIR") {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    if let Some(value) = env::var_os("SPLASH_DATA_DIR") {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Some(path.join("models"));
+        }
+    }
+    let home = env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/Splash/models"))
+}
+
+fn capabilities_from_splash_store(
+    root: &Path,
+    hugging_face_id: &str,
+) -> Option<catalog::ModelCapabilities> {
+    let record = find_installed_record(root, hugging_face_id)?;
+    let capabilities = capabilities_from_record(&record);
+    (!capabilities.is_empty()).then_some(capabilities)
+}
+
+/// Finds the installed Splash record for a model, preferring records whose
+/// reasoning metadata is complete (`off` present) and then the newest one.
+fn find_installed_record(root: &Path, hugging_face_id: &str) -> Option<Value> {
+    let mut candidates: Vec<(PathBuf, Value)> = Vec::new();
+    let mut paths: Vec<PathBuf> = vec![root.join(hugging_face_id).join("model.json")];
+    if let Ok(entries) = fs::read_dir(root.join(".resolved")) {
+        for entry in entries.flatten() {
+            paths.push(entry.path().join("model.json"));
+        }
+    }
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(model) = record.get("model").and_then(Value::as_str) else {
+            continue;
+        };
+        if model != hugging_face_id {
+            continue;
+        }
+        candidates.push((path, record));
+    }
+    candidates
+        .into_iter()
+        .max_by_key(|(path, record)| {
+            let complete = record
+                .pointer("/reasoning/off")
+                .and_then(Value::as_bool)
+                .is_some();
+            let modified = fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (complete, modified)
+        })
+        .map(|(_, record)| record)
+}
+
+fn capabilities_from_record(record: &Value) -> catalog::ModelCapabilities {
+    let context_length = context_length_from_record(record);
+    let input_modalities = input_modalities_from_record(record);
+    // Splash's record may come from an older release without `off`; the value
+    // decides whether thinking can be turned off, so without it reasoning is
+    // left for the next live `/v1/models` observation.
+    let reasoning = record
+        .get("reasoning")
+        .filter(|reasoning| reasoning.get("off").is_some())
+        .and_then(map_splash_reasoning);
+    catalog::ModelCapabilities {
+        context_length,
+        input_modalities,
+        reasoning,
+    }
+}
+
+fn context_length_from_record(record: &Value) -> Option<u64> {
+    let config_path = record
+        .pointer("/files/config.json/path")
+        .and_then(Value::as_str)?;
+    let text = fs::read_to_string(config_path).ok()?;
+    let config: Value = serde_json::from_str(&text).ok()?;
+    context_length_from_config(&config)
+}
+
+fn context_length_from_config(config: &Value) -> Option<u64> {
+    [
+        config.pointer("/text_config/max_position_embeddings"),
+        config.pointer("/text_config/context_length"),
+        config.get("max_position_embeddings"),
+        config.get("context_length"),
+        config.pointer("/text_config/model_max_length"),
+        config.get("model_max_length"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_u64)
+    .filter(|value| *value > 0)
+}
+
+fn input_modalities_from_record(record: &Value) -> Option<Vec<String>> {
+    let vision_format = record.get("vision_format").and_then(Value::as_str)?;
+    let vision = vision_format != "none";
+    let mut modalities = vec!["text".to_string()];
+    if vision {
+        modalities.push("image".into());
+        modalities.push("file".into());
+        if record
+            .get("family")
+            .and_then(Value::as_str)
+            .is_some_and(family_supports_video)
+        {
+            modalities.push("video".into());
+        }
+    }
+    Some(modalities)
+}
+
+/// Mirrors the video capability of Splash's model families (`families.py`);
+/// a live `/v1/models` observation replaces it when the model is loaded.
+fn family_supports_video(family: &str) -> bool {
+    matches!(family, "Muse-Glimmer-1.5-30B")
+}
+
 fn memory_sample(upstream: &Value, status: &RuntimeStatus) -> Option<Value> {
     let current = upstream
         .pointer("/memory_actual/current_bytes")
@@ -1687,6 +1866,186 @@ mod tests {
         assert!(reasoning.default_enabled);
         assert_eq!(reasoning.supported_efforts, vec!["high"]);
         assert_eq!(reasoning.default_effort.as_deref(), Some("high"));
+    }
+
+    async fn repair_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::init(&pool).await.unwrap();
+        pool
+    }
+
+    fn model_input(hugging_face_id: &str, name: &str) -> catalog::ModelInput {
+        catalog::ModelInput {
+            id: None,
+            hugging_face_id: hugging_face_id.into(),
+            name: name.into(),
+            generation_defaults: None,
+            lora: None,
+            max_completion_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_fills_missing_capabilities_from_splash_store() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.json");
+        fs::write(
+            &config,
+            json!({"text_config": {"max_position_embeddings": 262144}}).to_string(),
+        )
+        .unwrap();
+        let resolved = root.path().join(".resolved").join("install-1");
+        fs::create_dir_all(&resolved).unwrap();
+        fs::write(
+            resolved.join("model.json"),
+            json!({
+                "model": "org/model-GGUF:Q4",
+                "family": "Qwen3.8-27B",
+                "vision_format": "gguf",
+                "reasoning": {
+                    "thinks": true,
+                    "efforts": ["low", "medium", "high"],
+                    "default": "medium",
+                    "off": true
+                },
+                "files": {"config.json": {"path": config}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let pool = repair_pool().await;
+        let missing = catalog::add(&pool, model_input("org/model-GGUF:Q4", "Missing"), true)
+            .await
+            .unwrap();
+        let mut partial_input = model_input("org/model-GGUF:Q4", "Partial");
+        partial_input.id = Some("partial-model".into());
+        partial_input.max_completion_tokens = Some(8192);
+        let partial = catalog::add(&pool, partial_input, false).await.unwrap();
+        catalog::set_capabilities(
+            &pool,
+            &partial.key,
+            &catalog::ModelCapabilities {
+                context_length: Some(1024),
+                input_modalities: None,
+                reasoning: None,
+            },
+        )
+        .await
+        .unwrap();
+        let unavailable = catalog::add(&pool, model_input("org/other", "Other"), false)
+            .await
+            .unwrap();
+
+        let repaired = repair_missing_capabilities_in(&pool, root.path())
+            .await
+            .unwrap();
+        assert_eq!(repaired, 2);
+
+        let fixed = catalog::get(&pool, &missing.key).await.unwrap().unwrap();
+        let capabilities = fixed.capabilities.unwrap();
+        assert_eq!(capabilities.context_length, Some(262144));
+        assert_eq!(
+            capabilities.input_modalities,
+            Some(vec!["text".into(), "image".into(), "file".into()])
+        );
+        let reasoning = capabilities.reasoning.unwrap();
+        assert!(reasoning.default_enabled);
+        assert!(!reasoning.mandatory);
+        assert_eq!(
+            reasoning.supported_efforts,
+            vec!["none", "low", "medium", "high"]
+        );
+        assert_eq!(reasoning.default_effort.as_deref(), Some("medium"));
+
+        let merged = catalog::get(&pool, &partial.key).await.unwrap().unwrap();
+        let capabilities = merged.capabilities.unwrap();
+        assert_eq!(capabilities.context_length, Some(1024));
+        assert!(capabilities.input_modalities.is_some());
+        assert!(capabilities.reasoning.is_some());
+        assert_eq!(merged.max_completion_tokens, Some(8192));
+
+        let untouched = catalog::get(&pool, &unavailable.key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(untouched.capabilities.is_none());
+    }
+
+    #[tokio::test]
+    async fn repair_prefers_complete_record_and_maps_modalities() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.json");
+        fs::write(
+            &config,
+            json!({"max_position_embeddings": 32768}).to_string(),
+        )
+        .unwrap();
+        for (dir, record) in [
+            (
+                "old",
+                json!({
+                    "model": "org/vision",
+                    "family": "Muse-Glimmer-1.5-30B",
+                    "vision_format": "gguf",
+                    "reasoning": {"thinks": true, "efforts": ["high"], "default": "high"},
+                    "files": {"config.json": {"path": config}}
+                }),
+            ),
+            (
+                "new",
+                json!({
+                    "model": "org/vision",
+                    "family": "Muse-Glimmer-1.5-30B",
+                    "vision_format": "gguf",
+                    "reasoning": {
+                        "thinks": true,
+                        "efforts": ["high"],
+                        "default": "high",
+                        "off": true
+                    },
+                    "files": {"config.json": {"path": config}}
+                }),
+            ),
+            (
+                "text",
+                json!({
+                    "model": "org/text",
+                    "family": "Qwen4-35B-A3B",
+                    "vision_format": "none",
+                    "files": {"config.json": {"path": config}}
+                }),
+            ),
+        ] {
+            let dir = root.path().join(".resolved").join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("model.json"), record.to_string()).unwrap();
+        }
+
+        let vision = capabilities_from_splash_store(root.path(), "org/vision").unwrap();
+        assert_eq!(
+            vision.input_modalities,
+            Some(vec![
+                "text".into(),
+                "image".into(),
+                "file".into(),
+                "video".into()
+            ])
+        );
+        assert!(
+            vision
+                .reasoning
+                .is_some_and(|reasoning| !reasoning.mandatory)
+        );
+
+        let text = capabilities_from_splash_store(root.path(), "org/text").unwrap();
+        assert_eq!(text.input_modalities, Some(vec!["text".into()]));
+        assert_eq!(text.context_length, Some(32768));
+        assert!(text.reasoning.is_none());
     }
 
     #[test]

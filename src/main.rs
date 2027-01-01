@@ -34,6 +34,11 @@ async fn main() -> Result<()> {
     db::init(&pool).await?;
     db::ensure_bootstrap_admin(&pool).await?;
     catalog::ensure_default_from_env(&pool).await?;
+    match splash::repair_missing_capabilities(&pool).await {
+        Ok(0) => {}
+        Ok(count) => println!("Repaired model capabilities for {count} model(s)"),
+        Err(error) => eprintln!("Failed to repair model capabilities: {error:#}"),
+    }
     let stats = Arc::new(stats::Stats::load(pool.clone()).await);
     let splash = Arc::new(splash::SplashManager::new(
         pool.clone(),
