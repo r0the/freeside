@@ -3,74 +3,421 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Freeside</title>
+    <meta name="theme-color" content="#172033">
+    <title>Freeside · Model router</title>
     <link rel="stylesheet" href="/styles.css">
     <script src="/app.js" defer></script>
   </head>
   <body>
-    <main>
-      <h1>Freeside</h1>
-      <p id="status" role="status"></p>
-
-      <section id="login-section">
-        <h2>Sign in</h2>
-        <form id="login-form">
-          <label>Username <input id="login-username" autocomplete="username" required></label>
-          <label>Password <input id="login-password" type="password" autocomplete="current-password" required></label>
-          <button type="submit">Sign in</button>
-        </form>
-      </section>
-
-      <section id="app-section" hidden>
-        <div class="toolbar">
-          <strong id="current-user"></strong>
-          <button id="logout-button" type="button">Sign out</button>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand" aria-label="Freeside">
+          <span class="brand-mark" aria-hidden="true">F</span>
+          <span class="brand-copy">
+            <strong>Freeside</strong>
+            <small>Model router</small>
+          </span>
         </div>
-        <nav>
-          <button id="chat-tab" type="button">Chat</button>
-          <button id="admin-tab" type="button" hidden>Administration</button>
-        </nav>
+        <div id="status" class="status-message" role="status" aria-live="polite"></div>
+        <button id="logout-button" class="button button-ghost" type="button" hidden>Sign out</button>
+      </header>
 
-        <section id="chat-view">
-          <div id="messages" aria-live="polite"></div>
-          <form id="chat-form">
-            <label>Model (optional) <input id="chat-model"></label>
-            <label>Message <textarea id="chat-prompt" required></textarea></label>
-            <button type="submit">Send</button>
-          </form>
+      <main>
+        <section id="login-section" class="login-section" aria-labelledby="login-title">
+          <div class="login-card">
+            <div class="login-intro">
+              <p class="eyebrow">Welcome back</p>
+              <h1 id="login-title">Your models, in one place.</h1>
+              <p>Sign in to chat, monitor the router, and manage your model catalog.</p>
+            </div>
+            <form id="login-form" class="stack-form">
+              <label for="login-username">Username</label>
+              <input id="login-username" name="username" autocomplete="username" required>
+              <label for="login-password">Password</label>
+              <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+              <button class="button button-primary" type="submit">Sign in</button>
+            </form>
+          </div>
         </section>
 
-        <section id="admin-view" hidden>
-          <h2>Users</h2>
-          <ul id="users-list"></ul>
-          <form id="user-form">
-            <h3>Create user</h3>
-            <input id="user-username" placeholder="Username" required>
-            <input id="user-password" type="password" placeholder="Password" required>
-            <fieldset>
-              <legend>Roles</legend>
-              <label><input type="checkbox" name="user-role" value="admin"> admin</label>
-              <label><input type="checkbox" name="user-role" value="api"> api</label>
-              <label><input type="checkbox" name="user-role" value="chat" checked> chat</label>
-            </fieldset>
-            <button type="submit">Create user</button>
-          </form>
+        <section id="app-section" hidden>
+          <div class="app-layout">
+            <aside class="sidebar">
+              <div class="user-card">
+                <span class="user-card-label">Signed in as</span>
+                <strong id="current-user"></strong>
+                <span id="current-roles" class="user-roles"></span>
+              </div>
+              <nav class="main-nav" aria-label="Main navigation">
+                <button id="chat-tab" class="nav-button" type="button" data-view="chat">
+                  <span class="nav-symbol" aria-hidden="true">◌</span>
+                  <span>Chat</span>
+                </button>
+                <button id="status-tab" class="nav-button" type="button" data-view="status">
+                  <span class="nav-symbol" aria-hidden="true">✓</span>
+                  <span>Status</span>
+                </button>
+                <button id="statistics-tab" class="nav-button" type="button" data-view="statistics">
+                  <span class="nav-symbol" aria-hidden="true">▥</span>
+                  <span>Statistics</span>
+                </button>
+                <button id="models-tab" class="nav-button" type="button" data-view="models" hidden>
+                  <span class="nav-symbol" aria-hidden="true">◇</span>
+                  <span>Models</span>
+                </button>
+                <button id="admin-tab" class="nav-button" type="button" data-view="admin" hidden>
+                  <span class="nav-symbol" aria-hidden="true">⚙</span>
+                  <span>Administration</span>
+                </button>
+              </nav>
+              <div class="sidebar-footer">
+                <span class="session-dot" aria-hidden="true"></span>
+                Secure session
+              </div>
+            </aside>
 
-          <h2>API keys</h2>
-          <ul id="api-keys-list"></ul>
-          <form id="api-key-form">
-            <input id="api-key-name" placeholder="Name" required>
-            <fieldset>
-              <legend>Roles</legend>
-              <label><input type="checkbox" name="api-key-role" value="admin"> admin</label>
-              <label><input type="checkbox" name="api-key-role" value="api" checked> api</label>
-              <label><input type="checkbox" name="api-key-role" value="chat"> chat</label>
-            </fieldset>
-            <button type="submit">Create API key</button>
-          </form>
-          <p id="new-key" hidden></p>
+            <div class="workspace">
+              <section id="chat-view" class="view" aria-labelledby="chat-title">
+                <div class="view-header">
+                  <div>
+                    <p class="eyebrow">Workspace</p>
+                    <h1 id="chat-title">Chat</h1>
+                    <p class="view-description">Start a conversation with your configured model.</p>
+                  </div>
+                  <span class="view-badge">Splash</span>
+                </div>
+                <div class="chat-panel panel">
+                  <div id="messages" class="messages" aria-live="polite"></div>
+                  <form id="chat-form" class="chat-form">
+                    <label for="chat-model">Model <span class="label-hint">optional</span></label>
+                    <input id="chat-model" name="model" list="chat-model-options" placeholder="Default model">
+                    <datalist id="chat-model-options"></datalist>
+                    <label for="chat-prompt">Message</label>
+                    <textarea id="chat-prompt" name="prompt" rows="4" placeholder="Write a message…" required></textarea>
+                    <div class="form-actions">
+                      <span class="form-hint">Messages stay in this tab.</span>
+                      <button id="chat-send" class="button button-primary" type="submit">Send message</button>
+                    </div>
+                  </form>
+                </div>
+              </section>
+
+              <section id="status-view" class="view" aria-labelledby="status-title" hidden>
+                <div class="view-header">
+                  <div>
+                    <p class="eyebrow">Observability</p>
+                    <h1 id="status-title">Status</h1>
+                    <p class="view-description">Live router, upstream, dependency, and request information.</p>
+                  </div>
+                  <div class="header-controls">
+                    <label class="compact-label" for="status-range">Range
+                      <select id="status-range">
+                        <option value="session">Session</option>
+                        <option value="day">Day</option>
+                        <option value="week">Week</option>
+                        <option value="month">Month</option>
+                        <option value="all">All time</option>
+                      </select>
+                    </label>
+                    <button id="status-refresh" class="button button-secondary" type="button">Refresh</button>
+                  </div>
+                </div>
+
+                <div id="status-summary" class="summary-grid"></div>
+
+                <div class="dashboard-grid">
+                  <section class="panel" aria-labelledby="proxy-models-title">
+                    <div class="panel-heading">
+                      <h2 id="proxy-models-title">Proxy models</h2>
+                      <span class="panel-caption">Current availability</span>
+                    </div>
+                    <div id="status-models" class="table-wrap"></div>
+                  </section>
+                  <section class="panel" aria-labelledby="runtime-title">
+                    <div class="panel-heading">
+                      <h2 id="runtime-title">Runtime</h2>
+                      <span class="panel-caption">Upstream &amp; memory</span>
+                    </div>
+                    <div id="status-details" class="value-list"></div>
+                  </section>
+                </div>
+
+                <div class="dashboard-grid">
+                  <section class="panel" aria-labelledby="dependencies-title">
+                    <div class="panel-heading">
+                      <h2 id="dependencies-title">Dependencies</h2>
+                      <button id="dependencies-refresh" class="button button-small button-ghost" type="button">Refresh</button>
+                    </div>
+                    <div id="dependencies-list" class="dependency-list"></div>
+                  </section>
+                  <section class="panel" aria-labelledby="requests-title">
+                    <div class="panel-heading">
+                      <h2 id="requests-title">Requests</h2>
+                      <span class="panel-caption">Active &amp; queued</span>
+                    </div>
+                    <div id="request-lists" class="request-lists"></div>
+                  </section>
+                </div>
+
+                <section class="panel log-panel" aria-labelledby="splash-log-title">
+                  <div class="panel-heading log-heading">
+                    <div>
+                      <h2 id="splash-log-title">Splash log</h2>
+                      <span class="panel-caption">Streaming process output</span>
+                    </div>
+                    <div class="header-controls">
+                      <label class="checkbox-label" for="log-auto-scroll">
+                        <input id="log-auto-scroll" type="checkbox" checked>
+                        Auto-scroll
+                      </label>
+                      <button id="log-refresh" class="button button-small button-ghost" type="button">Refresh</button>
+                    </div>
+                  </div>
+                  <div id="splash-log" class="log-viewer" role="log" aria-live="off"></div>
+                  <p id="log-meta" class="panel-caption log-meta"></p>
+                </section>
+              </section>
+
+              <section id="statistics-view" class="view" aria-labelledby="statistics-title" hidden>
+                <div class="view-header">
+                  <div>
+                    <p class="eyebrow">Insights</p>
+                    <h1 id="statistics-title">Statistics</h1>
+                    <p class="view-description">Usage and generation metrics across your models.</p>
+                  </div>
+                  <div class="header-controls">
+                    <label class="compact-label" for="stats-range">Range
+                      <select id="stats-range">
+                        <option value="session">Session</option>
+                        <option value="day">Day</option>
+                        <option value="week">Week</option>
+                        <option value="month">Month</option>
+                        <option value="all">All time</option>
+                      </select>
+                    </label>
+                    <button id="statistics-refresh" class="button button-secondary" type="button">Refresh</button>
+                  </div>
+                </div>
+
+                <div id="stats-summary" class="summary-grid"></div>
+                <section class="panel" aria-labelledby="model-stats-title">
+                  <div class="panel-heading">
+                    <h2 id="model-stats-title">By model</h2>
+                    <span class="panel-caption">Selected range</span>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>Model</th>
+                          <th>Requests</th>
+                          <th>Tokens in</th>
+                          <th>Tokens out</th>
+                          <th>TTFT avg</th>
+                          <th>Prefill tok/s</th>
+                          <th>Decode tok/s</th>
+                          <th>Avg duration</th>
+                        </tr>
+                      </thead>
+                      <tbody id="stats-model-table"></tbody>
+                    </table>
+                  </div>
+                </section>
+                <section class="panel" aria-labelledby="model-starts-title">
+                  <div class="panel-heading">
+                    <h2 id="model-starts-title">Recent model starts</h2>
+                    <span class="panel-caption">Latest starts</span>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr><th>Time</th><th>Model</th><th>Result</th><th>Duration</th><th>Error</th></tr>
+                      </thead>
+                      <tbody id="stats-model-starts-table"></tbody>
+                    </table>
+                  </div>
+                </section>
+                <div id="stats-details" class="dashboard-grid stats-details"></div>
+              </section>
+
+              <section id="models-view" class="view" aria-labelledby="models-title" hidden>
+                <div class="view-header">
+                  <div>
+                    <p class="eyebrow">Catalog</p>
+                    <h1 id="models-title">Models</h1>
+                    <p class="view-description">Configure model aliases, generation defaults, downloads, and LoRAs.</p>
+                  </div>
+                  <button id="models-refresh" class="button button-secondary" type="button">Refresh catalog</button>
+                </div>
+
+                <section class="panel" aria-labelledby="add-model-title">
+                  <div class="panel-heading">
+                    <h2 id="add-model-title">Add a model</h2>
+                    <span class="panel-caption">Catalog entry</span>
+                  </div>
+                  <form id="model-form" class="model-form">
+                    <label for="model-preset">Preset</label>
+                    <select id="model-preset">
+                      <option value="">Choose a preset…</option>
+                    </select>
+                    <div class="form-grid">
+                      <label for="model-id">Model ID</label>
+                      <input id="model-id" name="id" placeholder="organization/model" required>
+                      <label for="model-name">Display name</label>
+                      <input id="model-name" name="name" placeholder="Model name" required>
+                      <label for="model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
+                      <input id="model-aliases" name="aliases" placeholder="alias-one, alias-two">
+                      <label for="model-temperature">Temperature</label>
+                      <input id="model-temperature" name="temperature" type="number" step="any" min="0" placeholder="Default">
+                      <label for="model-top-p">Top P</label>
+                      <input id="model-top-p" name="topP" type="number" step="any" min="0" max="1" placeholder="Default">
+                      <label for="model-top-k">Top K</label>
+                      <input id="model-top-k" name="topK" type="number" step="1" min="0" placeholder="Default">
+                      <label for="model-lora-id">LoRA ID</label>
+                      <input id="model-lora-id" name="loraId" placeholder="Optional">
+                      <label for="model-lora-revision">LoRA revision</label>
+                      <input id="model-lora-revision" name="loraRevision" placeholder="Optional">
+                      <label for="model-lora-path">LoRA path</label>
+                      <input id="model-lora-path" name="loraPath" placeholder="Optional">
+                    </div>
+                    <label class="checkbox-label" for="model-default">
+                      <input id="model-default" name="default" type="checkbox">
+                      Make this the default model
+                    </label>
+                    <div class="form-actions">
+                      <span class="form-hint">All fields are optional except ID and name.</span>
+                      <button class="button button-primary" type="submit">Add model</button>
+                    </div>
+                  </form>
+                </section>
+
+                <section class="panel" aria-labelledby="catalog-title">
+                  <div class="panel-heading">
+                    <h2 id="catalog-title">Model catalog</h2>
+                    <span id="catalog-meta" class="panel-caption"></span>
+                  </div>
+                  <div id="model-list" class="model-list"></div>
+                  <details id="removed-models-panel" class="removed-models">
+                    <summary>Removed models</summary>
+                    <div id="removed-model-list" class="removed-model-list"></div>
+                  </details>
+                </section>
+
+                <section id="lora-panel" class="panel" aria-labelledby="lora-title" hidden>
+                  <div class="panel-heading">
+                    <h2 id="lora-title">LoRA details</h2>
+                    <button id="lora-close" class="button button-small button-ghost" type="button">Close</button>
+                  </div>
+                  <div id="lora-content" class="value-list"></div>
+                  <button id="lora-download" class="button button-secondary" type="button" hidden>Download LoRA</button>
+                </section>
+              </section>
+
+              <section id="admin-view" class="view" aria-labelledby="admin-title" hidden>
+                <div class="view-header">
+                  <div>
+                    <p class="eyebrow">Access control</p>
+                    <h1 id="admin-title">Administration</h1>
+                    <p class="view-description">Manage users, roles, and API keys.</p>
+                  </div>
+                  <button id="admin-refresh" class="button button-secondary" type="button">Refresh</button>
+                </div>
+
+                <div class="admin-grid">
+                  <section class="panel" aria-labelledby="users-title">
+                    <div class="panel-heading">
+                      <h2 id="users-title">Users</h2>
+                      <span class="panel-caption">Roles can be edited per user</span>
+                    </div>
+                    <div id="users-list" class="list-container"></div>
+                  </section>
+                  <section class="panel" aria-labelledby="create-user-title">
+                    <div class="panel-heading">
+                      <h2 id="create-user-title">Create user</h2>
+                    </div>
+                    <form id="user-form" class="stack-form">
+                      <label for="user-username">Username</label>
+                      <input id="user-username" name="username" placeholder="Username" autocomplete="off" required>
+                      <label for="user-password">Password</label>
+                      <input id="user-password" name="password" type="password" placeholder="At least 12 characters" autocomplete="new-password" required>
+                      <fieldset>
+                        <legend>Roles</legend>
+                        <label><input type="checkbox" name="user-role" value="admin"> admin</label>
+                        <label><input type="checkbox" name="user-role" value="api"> api</label>
+                        <label><input type="checkbox" name="user-role" value="chat" checked> chat</label>
+                      </fieldset>
+                      <button class="button button-primary" type="submit">Create user</button>
+                    </form>
+                  </section>
+                </div>
+
+                <div class="admin-grid">
+                  <section class="panel" aria-labelledby="api-keys-title">
+                    <div class="panel-heading">
+                      <h2 id="api-keys-title">API keys</h2>
+                      <span class="panel-caption">Existing keys</span>
+                    </div>
+                    <div id="api-keys-list" class="list-container"></div>
+                  </section>
+                  <section class="panel" aria-labelledby="create-key-title">
+                    <div class="panel-heading">
+                      <h2 id="create-key-title">Create API key</h2>
+                    </div>
+                    <form id="api-key-form" class="stack-form">
+                      <label for="api-key-name">Name</label>
+                      <input id="api-key-name" name="name" placeholder="Name" required>
+                      <fieldset>
+                        <legend>Roles</legend>
+                        <label><input type="checkbox" name="api-key-role" value="admin"> admin</label>
+                        <label><input type="checkbox" name="api-key-role" value="api" checked> api</label>
+                        <label><input type="checkbox" name="api-key-role" value="chat"> chat</label>
+                      </fieldset>
+                      <button class="button button-primary" type="submit">Create API key</button>
+                    </form>
+                    <p id="new-key" class="new-key" hidden></p>
+                  </section>
+                </div>
+              </section>
+            </div>
+          </div>
         </section>
-      </section>
-    </main>
+      </main>
+    </div>
+
+    <dialog id="confirm-dialog" class="dialog">
+      <div class="dialog-body">
+        <p class="eyebrow">Please confirm</p>
+        <h2 id="confirm-title">Confirm action</h2>
+        <p id="confirm-message"></p>
+        <label id="confirm-key-field" for="confirm-key" hidden>
+          Type <code id="confirm-key-label"></code> to confirm
+          <input id="confirm-key" autocomplete="off">
+        </label>
+        <label id="remove-default-field" for="remove-default" hidden>
+          Replacement default model
+          <select id="remove-default"></select>
+        </label>
+        <div class="dialog-actions">
+          <button id="confirm-cancel" class="button button-secondary" type="button">Cancel</button>
+          <button id="confirm-accept" class="button button-danger" type="button">Confirm</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="model-edit-dialog" class="dialog">
+      <form id="model-edit-form" class="dialog-body stack-form">
+        <p class="eyebrow">Catalog entry</p>
+        <h2>Rename model</h2>
+        <input id="edit-model-key" type="hidden">
+        <label for="edit-model-name">Display name</label>
+        <input id="edit-model-name" required>
+        <label for="edit-model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
+        <input id="edit-model-aliases">
+        <div class="dialog-actions">
+          <button id="model-edit-cancel" class="button button-secondary" type="button">Cancel</button>
+          <button class="button button-primary" type="submit">Save changes</button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>
