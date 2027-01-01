@@ -246,49 +246,11 @@
                     <h1 id="models-title">Models</h1>
                     <p class="view-description">Configure model aliases, generation defaults, downloads, and LoRAs.</p>
                   </div>
-                  <button id="models-refresh" class="button button-secondary" type="button">Refresh catalog</button>
-                </div>
-
-                <section class="panel" aria-labelledby="add-model-title">
-                  <div class="panel-heading">
-                    <h2 id="add-model-title">Add a model</h2>
-                    <span class="panel-caption">Catalog entry</span>
+                  <div class="header-controls">
+                    <button id="models-add" class="button button-primary" type="button">Add model</button>
+                    <button id="models-refresh" class="button button-secondary" type="button">Refresh catalog</button>
                   </div>
-                  <form id="model-form" class="model-form">
-                    <label for="model-preset">Preset</label>
-                    <select id="model-preset">
-                      <option value="">Choose a preset…</option>
-                    </select>
-                    <div class="form-grid">
-                      <label for="model-id">Model ID</label>
-                      <input id="model-id" name="id" placeholder="organization/model" required>
-                      <label for="model-name">Display name</label>
-                      <input id="model-name" name="name" placeholder="Model name" required>
-                      <label for="model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
-                      <input id="model-aliases" name="aliases" placeholder="alias-one, alias-two">
-                      <label for="model-temperature">Temperature</label>
-                      <input id="model-temperature" name="temperature" type="number" step="any" min="0" placeholder="Default">
-                      <label for="model-top-p">Top P</label>
-                      <input id="model-top-p" name="topP" type="number" step="any" min="0" max="1" placeholder="Default">
-                      <label for="model-top-k">Top K</label>
-                      <input id="model-top-k" name="topK" type="number" step="1" min="0" placeholder="Default">
-                      <label for="model-lora-id">LoRA ID</label>
-                      <input id="model-lora-id" name="loraId" placeholder="Optional">
-                      <label for="model-lora-revision">LoRA revision</label>
-                      <input id="model-lora-revision" name="loraRevision" placeholder="Optional">
-                      <label for="model-lora-path">LoRA path</label>
-                      <input id="model-lora-path" name="loraPath" placeholder="Optional">
-                    </div>
-                    <label class="checkbox-label" for="model-default">
-                      <input id="model-default" name="default" type="checkbox">
-                      Make this the default model
-                    </label>
-                    <div class="form-actions">
-                      <span class="form-hint">All fields are optional except ID and name.</span>
-                      <button class="button button-primary" type="submit">Add model</button>
-                    </div>
-                  </form>
-                </section>
+                </div>
 
                 <section class="panel" aria-labelledby="catalog-title">
                   <div class="panel-heading">
@@ -403,15 +365,74 @@
       </div>
     </dialog>
 
-    <dialog id="model-edit-dialog" class="dialog">
+    <dialog id="model-add-dialog" class="dialog dialog-wide">
+      <form id="model-form" class="dialog-body stack-form">
+        <p class="eyebrow">Catalog entry</p>
+        <h2>Add a model</h2>
+        <label for="model-preset">Preset</label>
+        <select id="model-preset">
+          <option value="">Choose a preset…</option>
+        </select>
+        <div class="form-grid">
+          <label for="model-id">Model ID</label>
+          <input id="model-id" name="id" placeholder="organization/model" required>
+          <label for="model-name">Display name</label>
+          <input id="model-name" name="name" placeholder="Model name" required>
+          <label for="model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
+          <input id="model-aliases" name="aliases" placeholder="alias-one, alias-two">
+          <label for="model-temperature">Temperature</label>
+          <input id="model-temperature" name="temperature" type="number" step="any" min="0" max="2" placeholder="Default">
+          <label for="model-top-p">Top P</label>
+          <input id="model-top-p" name="topP" type="number" step="any" min="0" max="1" placeholder="Default">
+          <label for="model-top-k">Top K</label>
+          <input id="model-top-k" name="topK" type="number" step="1" min="0" placeholder="Default">
+          <label for="model-lora-id">LoRA ID</label>
+          <input id="model-lora-id" name="loraId" placeholder="Optional">
+          <label for="model-lora-revision">LoRA revision</label>
+          <input id="model-lora-revision" name="loraRevision" placeholder="Optional">
+          <label for="model-lora-path">LoRA path</label>
+          <input id="model-lora-path" name="loraPath" placeholder="Optional">
+        </div>
+        <label class="checkbox-label" for="model-default">
+          <input id="model-default" name="default" type="checkbox">
+          Make this the default model
+        </label>
+        <div class="dialog-actions">
+          <button id="model-add-cancel" class="button button-secondary" type="button">Cancel</button>
+          <button class="button button-primary" type="submit">Add model</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="model-edit-dialog" class="dialog dialog-wide">
       <form id="model-edit-form" class="dialog-body stack-form">
         <p class="eyebrow">Catalog entry</p>
-        <h2>Rename model</h2>
+        <h2>Edit model</h2>
         <input id="edit-model-key" type="hidden">
-        <label for="edit-model-name">Display name</label>
-        <input id="edit-model-name" required>
-        <label for="edit-model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
-        <input id="edit-model-aliases">
+        <div class="form-grid">
+          <label for="edit-model-id">Model ID</label>
+          <input id="edit-model-id" name="id" placeholder="organization/model" required>
+          <label for="edit-model-name">Display name</label>
+          <input id="edit-model-name" name="name" placeholder="Model name" required>
+          <label for="edit-model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
+          <input id="edit-model-aliases" name="aliases" placeholder="alias-one, alias-two">
+          <label for="edit-model-temperature">Temperature</label>
+          <input id="edit-model-temperature" name="temperature" type="number" step="any" min="0" max="2" placeholder="Default">
+          <label for="edit-model-top-p">Top P</label>
+          <input id="edit-model-top-p" name="topP" type="number" step="any" min="0" max="1" placeholder="Default">
+          <label for="edit-model-top-k">Top K</label>
+          <input id="edit-model-top-k" name="topK" type="number" step="1" min="0" placeholder="Default">
+          <label for="edit-model-lora-id">LoRA ID</label>
+          <input id="edit-model-lora-id" name="loraId" placeholder="Optional">
+          <label for="edit-model-lora-revision">LoRA revision</label>
+          <input id="edit-model-lora-revision" name="loraRevision" placeholder="Optional">
+          <label for="edit-model-lora-path">LoRA path</label>
+          <input id="edit-model-lora-path" name="loraPath" placeholder="Optional">
+        </div>
+        <label class="checkbox-label" for="edit-model-default">
+          <input id="edit-model-default" name="default" type="checkbox">
+          Default model
+        </label>
         <div class="dialog-actions">
           <button id="model-edit-cancel" class="button button-secondary" type="button">Cancel</button>
           <button class="button button-primary" type="submit">Save changes</button>

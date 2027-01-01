@@ -106,6 +106,52 @@ pub struct ModelInfo {
     pub created_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ModelUpdate {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub aliases: Option<Vec<String>>,
+    pub generation_defaults: Option<Option<GenerationDefaults>>,
+    pub lora: Option<Option<Lora>>,
+}
+
+impl ModelUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.id.is_none()
+            && self.name.is_none()
+            && self.aliases.is_none()
+            && self.generation_defaults.is_none()
+            && self.lora.is_none()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(id) = &self.id
+            && (id.trim().is_empty() || id.trim() != id)
+        {
+            bail!("id must be a non-empty value without surrounding whitespace");
+        }
+        if let Some(name) = &self.name
+            && (name.trim().is_empty() || name.trim() != name)
+        {
+            bail!("name must be a non-empty value without surrounding whitespace");
+        }
+        if let Some(aliases) = &self.aliases {
+            for alias in aliases {
+                if alias.trim().is_empty() || alias.trim() != alias {
+                    bail!("aliases must be non-empty values without surrounding whitespace");
+                }
+            }
+        }
+        if let Some(Some(defaults)) = &self.generation_defaults {
+            defaults.validate()?;
+        }
+        if let Some(Some(lora)) = &self.lora {
+            lora.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemovedModel {
@@ -387,36 +433,57 @@ pub async fn set_default(pool: &SqlitePool, key: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub async fn rename(
+pub async fn update(
     pool: &SqlitePool,
     key: &str,
-    name: Option<String>,
-    aliases: Option<Vec<String>>,
+    update: ModelUpdate,
 ) -> Result<Option<ModelInfo>> {
-    if let Some(name) = &name
-        && (name.trim().is_empty() || name.trim() != name)
-    {
-        bail!("name must be a non-empty value without surrounding whitespace");
-    }
-    if let Some(aliases) = &aliases {
-        for alias in aliases {
-            if alias.trim().is_empty() || alias.trim() != alias {
-                bail!("aliases must be non-empty values without surrounding whitespace");
-            }
-        }
-    }
-    let Some(current) = get(pool, key).await? else {
+    update.validate()?;
+    if get(pool, key).await?.is_none() {
         return Ok(None);
+    }
+    let generation_defaults: Option<Option<String>> = match &update.generation_defaults {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(defaults)) if defaults.is_empty() => Some(None),
+        Some(Some(defaults)) => Some(Some(serde_json::to_string(defaults)?)),
     };
+    let lora: Option<Option<String>> = match &update.lora {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(lora)) => Some(Some(serde_json::to_string(lora)?)),
+    };
+
     let mut transaction = pool.begin().await?;
-    if let Some(name) = &name {
+    if let Some(id) = &update.id {
+        sqlx::query("UPDATE models SET id = ? WHERE key = ?")
+            .bind(id)
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if let Some(name) = &update.name {
         sqlx::query("UPDATE models SET name = ? WHERE key = ?")
             .bind(name)
             .bind(key)
             .execute(&mut *transaction)
             .await?;
     }
-    if let Some(aliases) = &aliases {
+    if let Some(value) = generation_defaults {
+        sqlx::query("UPDATE models SET generation_defaults = ? WHERE key = ?")
+            .bind(value)
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if let Some(value) = lora {
+        sqlx::query("UPDATE models SET lora = ? WHERE key = ?")
+            .bind(value)
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if let Some(aliases) = &update.aliases {
         sqlx::query("DELETE FROM model_aliases WHERE model_key = ?")
             .bind(key)
             .execute(&mut *transaction)
@@ -430,7 +497,6 @@ pub async fn rename(
         }
     }
     transaction.commit().await?;
-    let _ = current;
     get(pool, key).await
 }
 
@@ -651,11 +717,14 @@ mod tests {
             Some("main")
         );
 
-        let renamed = rename(
+        let renamed = update(
             &pool,
             &created.key,
-            Some("Renamed".into()),
-            Some(vec!["alias-a".into(), "alias-b".into()]),
+            ModelUpdate {
+                name: Some("Renamed".into()),
+                aliases: Some(vec!["alias-a".into(), "alias-b".into()]),
+                ..ModelUpdate::default()
+            },
         )
         .await?
         .unwrap();
@@ -667,6 +736,73 @@ mod tests {
             Some(created.key.as_str())
         );
         assert!(resolve_key(&pool, "typed").await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn updates_and_clears_all_editable_fields() -> Result<()> {
+        let pool = test_pool().await?;
+        let mut new_model = input("org/typed", "Typed", &["typed"]);
+        new_model.generation_defaults = Some(GenerationDefaults {
+            temperature: Some(0.7),
+            top_p: Some(0.9),
+            top_k: Some(40),
+        });
+        new_model.lora = Some(Lora {
+            id: "owner/adapter".into(),
+            revision: Some("main".into()),
+            path: Some("~/loras/adapter".into()),
+        });
+        let created = add(&pool, new_model, true).await?;
+
+        let updated = update(
+            &pool,
+            &created.key,
+            ModelUpdate {
+                id: Some("org/other".into()),
+                name: Some("Edited".into()),
+                aliases: Some(vec!["edited".into()]),
+                generation_defaults: Some(Some(GenerationDefaults {
+                    temperature: Some(0.2),
+                    top_p: None,
+                    top_k: None,
+                })),
+                lora: Some(Some(Lora {
+                    id: "owner/other-adapter".into(),
+                    revision: None,
+                    path: None,
+                })),
+            },
+        )
+        .await?
+        .unwrap();
+        assert_eq!(updated.id, "org/other");
+        assert_eq!(updated.name, "Edited");
+        assert_eq!(updated.aliases, vec!["edited"]);
+        assert_eq!(
+            updated.generation_defaults.as_ref().unwrap().temperature,
+            Some(0.2)
+        );
+        assert_eq!(updated.lora.as_ref().unwrap().id, "owner/other-adapter");
+
+        let cleared = update(
+            &pool,
+            &created.key,
+            ModelUpdate {
+                generation_defaults: Some(None),
+                lora: Some(None),
+                ..ModelUpdate::default()
+            },
+        )
+        .await?
+        .unwrap();
+        assert!(cleared.generation_defaults.is_none());
+        assert!(cleared.lora.is_none());
+        assert!(
+            update(&pool, "missing", ModelUpdate::default())
+                .await?
+                .is_none()
+        );
         Ok(())
     }
 

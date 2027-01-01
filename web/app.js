@@ -834,7 +834,7 @@ function renderCatalog() {
       if (title) button.title = title;
       actions.append(button);
     };
-    addAction("Rename", "rename");
+    addAction("Edit", "edit");
     if (!isDefaultModel(model)) addAction("Set default", "default");
     const preparing = ["checking", "downloading", "finalizing", "cancelling"].includes(availability.state);
     if (preparing) addAction("Cancel", "cancel", "button-danger-soft");
@@ -1001,6 +1001,40 @@ function fillModelForm(preset) {
   byId("model-default").checked = Boolean(preset.default);
 }
 
+function fillEditModelForm(model) {
+  byId("edit-model-id").value = model.id || "";
+  byId("edit-model-name").value = modelName(model);
+  byId("edit-model-aliases").value = Array.isArray(model.aliases) ? model.aliases.join(", ") : "";
+  const generation = model.generationDefaults || {};
+  byId("edit-model-temperature").value = generation.temperature ?? "";
+  byId("edit-model-top-p").value = generation.topP ?? "";
+  byId("edit-model-top-k").value = generation.topK ?? "";
+  const lora = model.lora || {};
+  byId("edit-model-lora-id").value = lora.id || "";
+  byId("edit-model-lora-revision").value = lora.revision || "";
+  byId("edit-model-lora-path").value = lora.path || "";
+  byId("edit-model-default").checked = isDefaultModel(model);
+}
+
+function modelParametersFrom(prefix) {
+  const value = (suffix) => byId(`${prefix}${suffix}`).value;
+  const lora = {
+    id: value("lora-id").trim(),
+    revision: value("lora-revision").trim() || null,
+    path: value("lora-path").trim() || null,
+  };
+  const hasLora = Object.values(lora).some(Boolean);
+  if (hasLora && !lora.id) throw new Error("LoRA ID is required when LoRA fields are set.");
+  return {
+    generationDefaults: {
+      temperature: numberOrNull(value("temperature")),
+      topP: numberOrNull(value("top-p")),
+      topK: numberOrNull(value("top-k")),
+    },
+    lora: hasLora ? lora : null,
+  };
+}
+
 function openDialog(dialog) {
   if (typeof dialog.showModal === "function") dialog.showModal();
   else dialog.setAttribute("open", "");
@@ -1050,10 +1084,9 @@ async function handleModelAction(button) {
   if (!model) return;
 
   try {
-    if (action === "rename") {
+    if (action === "edit") {
       byId("edit-model-key").value = key;
-      byId("edit-model-name").value = modelName(model);
-      byId("edit-model-aliases").value = Array.isArray(model.aliases) ? model.aliases.join(", ") : "";
+      fillEditModelForm(model);
       openDialog(byId("model-edit-dialog"));
       return;
     }
@@ -1266,33 +1299,28 @@ byId("model-preset").addEventListener("change", (event) => {
   fillModelForm(Number.isInteger(index) && index >= 0 ? state.presets[index] : null);
 });
 
+byId("models-add").addEventListener("click", () => {
+  byId("model-form").reset();
+  byId("model-preset").value = "";
+  openDialog(byId("model-add-dialog"));
+});
+
 byId("model-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
-    const lora = {
-      id: byId("model-lora-id").value.trim(),
-      revision: byId("model-lora-revision").value.trim() || null,
-      path: byId("model-lora-path").value.trim() || null,
-    };
-    const hasLora = Object.values(lora).some(Boolean);
-    if (hasLora && !lora.id) throw new Error("LoRA ID is required when LoRA fields are set.");
+    const parameters = modelParametersFrom("model-");
     await request("/api/admin/models", {
       method: "POST",
       body: JSON.stringify({
         id: byId("model-id").value,
         name: byId("model-name").value,
         aliases: parseAliases(byId("model-aliases").value),
-        generationDefaults: {
-          temperature: numberOrNull(byId("model-temperature").value),
-          topP: numberOrNull(byId("model-top-p").value),
-          topK: numberOrNull(byId("model-top-k").value),
-        },
-        lora: hasLora ? lora : null,
+        generationDefaults: parameters.generationDefaults,
+        lora: parameters.lora,
         default: byId("model-default").checked,
       }),
     });
-    event.target.reset();
-    byId("model-preset").value = "";
+    closeDialog(byId("model-add-dialog"));
     await loadModels();
     setStatus("Model added");
   } catch (error) {
@@ -1305,21 +1333,27 @@ byId("model-edit-form").addEventListener("submit", async (event) => {
   const key = byId("edit-model-key").value;
   if (!key) return;
   try {
+    const parameters = modelParametersFrom("edit-model-");
     await request(`/api/admin/models/${encodeURIComponent(key)}`, {
       method: "PATCH",
       body: JSON.stringify({
+        id: byId("edit-model-id").value,
         name: byId("edit-model-name").value,
         aliases: parseAliases(byId("edit-model-aliases").value),
+        generationDefaults: parameters.generationDefaults,
+        lora: parameters.lora,
+        default: byId("edit-model-default").checked,
       }),
     });
     closeDialog(byId("model-edit-dialog"));
     await loadModels();
-    setStatus("Model renamed");
+    setStatus("Model updated");
   } catch (error) {
     setStatus(error.message);
   }
 });
 
+byId("model-add-cancel").addEventListener("click", () => closeDialog(byId("model-add-dialog")));
 byId("model-edit-cancel").addEventListener("click", () => closeDialog(byId("model-edit-dialog")));
 byId("confirm-cancel").addEventListener("click", () => {
   state.confirmAction = null;

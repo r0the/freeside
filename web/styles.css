@@ -975,6 +975,15 @@ input[type="checkbox"] {
   box-shadow: 0 24px 70px rgba(23, 32, 51, 0.25);
 }
 
+.dialog-wide {
+  width: min(94vw, 640px);
+}
+
+.dialog-body {
+  max-height: min(88vh, 760px);
+  overflow-y: auto;
+}
+
 .dialog::backdrop {
   background: rgba(23, 32, 51, 0.45);
   backdrop-filter: blur(3px);

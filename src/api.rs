@@ -208,9 +208,13 @@ struct WeightDeleteRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RenameModelRequest {
+struct UpdateModelRequest {
+    id: Option<String>,
     name: Option<String>,
     aliases: Option<Vec<String>>,
+    generation_defaults: Option<Option<catalog::GenerationDefaults>>,
+    lora: Option<Option<catalog::Lora>>,
+    default: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -248,7 +252,7 @@ pub fn router(pool: SqlitePool, splash: Arc<SplashManager>) -> Router {
         .route("/api/admin/models/presets", get(model_presets))
         .route(
             "/api/admin/models/{key}",
-            axum::routing::patch(rename_model).delete(remove_model),
+            axum::routing::patch(update_model).delete(remove_model),
         )
         .route("/api/admin/models/{key}/default", put(set_default_model))
         .route(
@@ -723,33 +727,80 @@ async fn model_presets(
     })))
 }
 
-async fn rename_model(
+async fn update_model(
     State(pool): State<SqlitePool>,
+    Extension(manager): Extension<Arc<SplashManager>>,
     Path(key): Path<String>,
     headers: HeaderMap,
-    Json(request): Json<RenameModelRequest>,
+    Json(request): Json<UpdateModelRequest>,
 ) -> ApiResult<Json<ModelView>> {
     require_role(&pool, &headers, Role::Admin).await?;
     let resolved = catalog::resolve_key(&pool, &key)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if request.name.is_none() && request.aliases.is_none() {
+    let current = catalog::get(&pool, &resolved)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let update = catalog::ModelUpdate {
+        id: request.id,
+        name: request.name,
+        aliases: request.aliases,
+        generation_defaults: request.generation_defaults,
+        lora: request.lora,
+    };
+    if update.is_empty() && request.default.is_none() {
         return Err(ApiError::BadRequest(
-            "name or aliases is required".to_string(),
+            "At least one field is required".to_string(),
         ));
     }
-    if let Some(name) = &request.name {
+    if let Some(id) = &update.id {
+        validate_model_id(id)?;
+        if id != &current.id
+            && (manager.loaded_model_key().as_deref() == Some(resolved.as_str())
+                || manager.is_download_active(&resolved))
+        {
+            return Err(ApiError::Conflict(
+                "Model ID cannot change while the model is loaded or downloading".to_string(),
+            ));
+        }
+    }
+    if let Some(name) = &update.name {
         validate_name(name, "name")?;
     }
-    if let Some(aliases) = &request.aliases {
+    if let Some(aliases) = &update.aliases {
         for alias in aliases {
             validate_name(alias, "alias")?;
         }
     }
-    let updated = catalog::rename(&pool, &resolved, request.name, request.aliases)
+    if let Some(Some(defaults)) = &update.generation_defaults {
+        defaults
+            .validate()
+            .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
+    }
+    if let Some(Some(lora)) = &update.lora {
+        lora.validate()
+            .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?;
+    }
+    if request.default == Some(false) && current.is_default {
+        return Err(ApiError::BadRequest(
+            "A default model must remain selected; choose another default model instead"
+                .to_string(),
+        ));
+    }
+    let updated = catalog::update(&pool, &resolved, update)
         .await
         .map_err(|error| ApiError::BadRequest(format!("{error:#}")))?
         .ok_or(ApiError::NotFound)?;
+    if request.default == Some(true) && !catalog::set_default(&pool, &resolved).await? {
+        return Err(ApiError::NotFound);
+    }
+    let updated = if request.default == Some(true) {
+        catalog::get(&pool, &resolved)
+            .await?
+            .ok_or(ApiError::NotFound)?
+    } else {
+        updated
+    };
     Ok(Json(ModelView::from_info(updated)))
 }
 
