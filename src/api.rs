@@ -237,8 +237,7 @@ async fn login(
         .await?;
     transaction.commit().await?;
 
-    let cookie =
-        format!("freeside_session={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=28800");
+    let cookie = format!("freeside_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800");
     let mut response = Json(UserView {
         id,
         username,
@@ -259,9 +258,7 @@ async fn logout(State(pool): State<SqlitePool>, headers: HeaderMap) -> Result<Re
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(
         SET_COOKIE,
-        HeaderValue::from_static(
-            "freeside_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-        ),
+        HeaderValue::from_static("freeside_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
     );
     Ok(response)
 }

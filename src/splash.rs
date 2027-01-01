@@ -76,6 +76,13 @@ impl SplashManager {
         }
     }
 
+    pub async fn shutdown(&self) {
+        let mut inner = self.inner.lock().await;
+        if let Err(error) = stop_current(&mut inner, &self.config).await {
+            eprintln!("Failed to stop Splash: {error:#}");
+        }
+    }
+
     pub async fn forward(self: &Arc<Self>, model: Model, body: Vec<u8>) -> Result<Response> {
         let mut guard = self.inner.clone().lock_owned().await;
         if guard.current_model.as_deref() != Some(model.key.as_str()) {
@@ -134,8 +141,8 @@ async fn start_model(
         .arg(&model.key)
         .env("SPLASH_API_KEY", &config.api_key)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
         .kill_on_drop(true);
     #[cfg(unix)]
     unsafe {
