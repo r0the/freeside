@@ -1019,7 +1019,6 @@ impl SplashManager {
                         "huggingFaceId": model.hugging_face_id,
                         "upstreamId": model.hugging_face_id,
                         "modelKey": model.key,
-                        "aliases": model.aliases,
                         "lora": model.lora.as_ref().map(|lora| lora.id.clone()),
                         "active": is_current && phase == "ready",
                         "current": is_current,

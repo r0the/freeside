@@ -46,17 +46,11 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
             lora TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
-        "CREATE TABLE IF NOT EXISTS model_aliases (
-            model_key TEXT NOT NULL REFERENCES models(key) ON DELETE CASCADE,
-            alias TEXT NOT NULL UNIQUE,
-            PRIMARY KEY (model_key, alias)
-        )",
         "CREATE TABLE IF NOT EXISTS removed_models (
             key TEXT PRIMARY KEY,
             id TEXT NOT NULL,
             hugging_face_id TEXT NOT NULL,
             name TEXT NOT NULL,
-            aliases TEXT NOT NULL DEFAULT '[]',
             deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
         "CREATE TABLE IF NOT EXISTS request_stats (
@@ -95,6 +89,24 @@ async fn migrate_models_table(pool: &SqlitePool) -> Result<()> {
     .await?;
     rename_upstream_id_columns(pool, "models").await?;
     rename_upstream_id_columns(pool, "removed_models").await?;
+    drop_legacy_aliases(pool).await?;
+    Ok(())
+}
+
+/// Model aliases were removed; drop their storage from older databases.
+async fn drop_legacy_aliases(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("DROP TABLE IF EXISTS model_aliases")
+        .execute(pool)
+        .await?;
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('removed_models')")
+            .fetch_all(pool)
+            .await?;
+    if columns.iter().any(|name| name == "aliases") {
+        sqlx::query("ALTER TABLE removed_models DROP COLUMN aliases")
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
@@ -215,11 +227,17 @@ mod tests {
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table'
-               AND name IN ('users', 'user_roles', 'api_keys', 'api_key_roles', 'sessions', 'models', 'model_aliases', 'removed_models', 'request_stats')",
+               AND name IN ('users', 'user_roles', 'api_keys', 'api_key_roles', 'sessions', 'models', 'removed_models', 'request_stats')",
         )
         .fetch_one(&pool)
         .await?;
-        assert_eq!(tables, 9);
+        assert_eq!(tables, 8);
+        let aliases_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'model_aliases'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(aliases_table, 0);
         let columns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('models')
              WHERE name IN ('generation_defaults', 'lora', 'created_at', 'hugging_face_id')",
@@ -249,6 +267,15 @@ mod tests {
         sqlx::query(
             "INSERT INTO models (key, id, name, is_default)
              VALUES ('model-1', 'org/model', 'Model', 1)",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE model_aliases (
+                model_key TEXT NOT NULL,
+                alias TEXT NOT NULL UNIQUE,
+                PRIMARY KEY (model_key, alias)
+            )",
         )
         .execute(&pool)
         .await?;
@@ -294,6 +321,17 @@ mod tests {
                 .await?;
         assert_eq!(id, "org/old");
         assert_eq!(hugging_face_id, "org/old");
+        let removed_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('removed_models')")
+                .fetch_all(&pool)
+                .await?;
+        assert!(!removed_columns.iter().any(|name| name == "aliases"));
+        let aliases_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'model_aliases'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(aliases_table, 0);
         Ok(())
     }
 }

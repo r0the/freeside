@@ -786,7 +786,7 @@ function updateChatModelOptions() {
   const list = byId("chat-model-options");
   list.replaceChildren();
   for (const model of state.catalog?.models || []) {
-    const values = [model.id, model.name, ...(Array.isArray(model.aliases) ? model.aliases : [])].filter(Boolean);
+    const values = [model.id, model.name].filter(Boolean);
     for (const value of new Set(values)) {
       const option = document.createElement("option");
       option.value = value;
@@ -825,7 +825,6 @@ function renderCatalog() {
     card.append(header);
 
     const meta = makeElement("div", "model-meta");
-    meta.append(makeElement("div", "", `Aliases: ${Array.isArray(model.aliases) && model.aliases.length ? model.aliases.join(", ") : "none"}`));
     if (model.generationDefaults) meta.append(makeElement("div", "", `Generation: ${formatValue(model.generationDefaults)}`));
     if (model.lora) meta.append(makeElement("div", "", `LoRA: ${formatValue(model.lora)}`));
     card.append(meta);
@@ -984,10 +983,6 @@ async function loadAdmin() {
   renderApiKeys(keys);
 }
 
-function parseAliases(value) {
-  return value.split(",").map((alias) => alias.trim()).filter(Boolean);
-}
-
 function numberOrNull(value) {
   if (value.trim() === "") return null;
   const number = Number(value);
@@ -999,7 +994,6 @@ function fillModelForm(preset) {
   if (!preset) return;
   byId("model-hugging-face-id").value = preset.huggingFaceId || "";
   byId("model-name").value = preset.name || "";
-  byId("model-aliases").value = Array.isArray(preset.aliases) ? preset.aliases.join(", ") : "";
   const generation = preset.generationDefaults || {};
   byId("model-temperature").value = generation.temperature ?? "";
   byId("model-top-p").value = generation.topP ?? "";
@@ -1018,7 +1012,6 @@ function fillEditModelForm(model) {
   byId("edit-model-hugging-face-id-display").textContent = model.huggingFaceId || "—";
   byId("edit-model-id").value = model.id || "";
   byId("edit-model-name").value = modelName(model);
-  byId("edit-model-aliases").value = Array.isArray(model.aliases) ? model.aliases.join(", ") : "";
   const generation = model.generationDefaults || {};
   byId("edit-model-temperature").value = generation.temperature ?? "";
   byId("edit-model-top-p").value = generation.topP ?? "";
@@ -1330,7 +1323,6 @@ byId("model-form").addEventListener("submit", async (event) => {
         huggingFaceId: byId("model-hugging-face-id").value.trim(),
         id: id || undefined,
         name: byId("model-name").value,
-        aliases: parseAliases(byId("model-aliases").value),
         generationDefaults: parameters.generationDefaults,
         lora: parameters.lora,
         default: byId("model-default").checked,
@@ -1355,7 +1347,6 @@ byId("model-edit-form").addEventListener("submit", async (event) => {
       body: JSON.stringify({
         id: byId("edit-model-id").value.trim(),
         name: byId("edit-model-name").value,
-        aliases: parseAliases(byId("edit-model-aliases").value),
         generationDefaults: parameters.generationDefaults,
         lora: parameters.lora,
         default: byId("edit-model-default").checked,

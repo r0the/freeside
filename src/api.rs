@@ -131,7 +131,6 @@ struct ModelView {
     id: String,
     hugging_face_id: String,
     name: String,
-    aliases: Vec<String>,
     default: bool,
     generation_defaults: Option<catalog::GenerationDefaults>,
     lora: Option<catalog::Lora>,
@@ -146,7 +145,6 @@ impl ModelView {
             id: info.id,
             hugging_face_id: info.hugging_face_id,
             name: info.name,
-            aliases: info.aliases,
             default: info.is_default,
             generation_defaults: info.generation_defaults,
             lora: info.lora,
@@ -168,7 +166,6 @@ struct CreateModelRequest {
     hugging_face_id: Option<String>,
     preset: Option<String>,
     name: Option<String>,
-    aliases: Option<Vec<String>>,
     generation_defaults: Option<catalog::GenerationDefaults>,
     lora: Option<catalog::Lora>,
     default: Option<bool>,
@@ -214,7 +211,6 @@ struct WeightDeleteRequest {
 struct UpdateModelRequest {
     id: Option<String>,
     name: Option<String>,
-    aliases: Option<Vec<String>>,
     generation_defaults: Option<Option<catalog::GenerationDefaults>>,
     lora: Option<Option<catalog::Lora>>,
     default: Option<bool>,
@@ -603,8 +599,7 @@ async fn public_models(
             json!({
                 "id": model.id,
                 "object": "model",
-                "name": model.name,
-                "aliases": model.aliases
+                "name": model.name
             })
         })
         .collect::<Vec<_>>();
@@ -651,13 +646,6 @@ async fn create_model(
         .or_else(|| preset.as_ref().map(|preset| preset.name.clone()))
         .unwrap_or_else(|| hugging_face_id.clone());
     validate_name(&name, "name")?;
-    let aliases = request
-        .aliases
-        .or_else(|| preset.as_ref().map(|preset| preset.aliases.clone()))
-        .unwrap_or_default();
-    for alias in &aliases {
-        validate_name(alias, "alias")?;
-    }
     if let Some(defaults) = &request.generation_defaults {
         defaults
             .validate()
@@ -673,7 +661,6 @@ async fn create_model(
             id: request.id,
             hugging_face_id,
             name,
-            aliases,
             generation_defaults: request.generation_defaults,
             lora: request.lora,
         },
@@ -741,7 +728,7 @@ async fn update_model(
     Json(request): Json<UpdateModelRequest>,
 ) -> ApiResult<Json<ModelView>> {
     require_role(&pool, &headers, Role::Admin).await?;
-    let resolved = catalog::resolve_key(&pool, &key)
+    let resolved = catalog::resolve_admin_key(&pool, &key)
         .await?
         .ok_or(ApiError::NotFound)?;
     let current = catalog::get(&pool, &resolved)
@@ -750,7 +737,6 @@ async fn update_model(
     let update = catalog::ModelUpdate {
         id: request.id,
         name: request.name,
-        aliases: request.aliases,
         generation_defaults: request.generation_defaults,
         lora: request.lora,
     };
@@ -764,11 +750,6 @@ async fn update_model(
     }
     if let Some(name) = &update.name {
         validate_name(name, "name")?;
-    }
-    if let Some(aliases) = &update.aliases {
-        for alias in aliases {
-            validate_name(alias, "alias")?;
-        }
     }
     if let Some(Some(defaults)) = &update.generation_defaults {
         defaults
@@ -810,7 +791,7 @@ async fn remove_model(
     request: Request,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_role(&pool, &headers, Role::Admin).await?;
-    let resolved = catalog::resolve_key(&pool, &key)
+    let resolved = catalog::resolve_admin_key(&pool, &key)
         .await?
         .ok_or(ApiError::NotFound)?;
     if manager.loaded_model_key().as_deref() == Some(resolved.as_str()) {
@@ -972,7 +953,7 @@ async fn delete_model_weights(
 }
 
 async fn require_model(pool: &SqlitePool, key: &str) -> ApiResult<catalog::Model> {
-    let resolved = catalog::resolve_key(pool, key)
+    let resolved = catalog::resolve_admin_key(pool, key)
         .await?
         .ok_or(ApiError::NotFound)?;
     let info = catalog::get(pool, &resolved)

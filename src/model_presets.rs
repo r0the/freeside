@@ -5,7 +5,6 @@ use serde::Serialize;
 pub struct ModelPreset {
     pub hugging_face_id: String,
     pub name: String,
-    pub aliases: Vec<String>,
     pub description: String,
 }
 
@@ -14,13 +13,11 @@ pub fn curated_models() -> Vec<ModelPreset> {
         ModelPreset {
             hugging_face_id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL".into(),
             name: "Qwen4 35B A3B · UD Q4_K_XL".into(),
-            aliases: vec!["qwen4-35b".into(), "qwen4-q4-xl".into()],
             description: "Large Qwen4 model with UD-Q4_K_XL quantization".into(),
         },
         ModelPreset {
             hugging_face_id: "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M".into(),
             name: "Qwen3.8 27B · UD Q4_K_M".into(),
-            aliases: vec!["qwen3.8-27b".into(), "qwen3.8-q4".into()],
             description: "Qwen3.8 model with UD-Q4_K_M quantization".into(),
         },
     ]
@@ -37,16 +34,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_have_unique_ids_and_aliases() {
+    fn presets_have_unique_ids_and_names() {
         let presets = curated_models();
         assert!(!presets.is_empty());
         let mut ids = std::collections::HashSet::new();
-        let mut aliases = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
         for preset in presets {
             assert!(ids.insert(preset.hugging_face_id));
-            for alias in preset.aliases {
-                assert!(aliases.insert(alias));
-            }
+            assert!(names.insert(preset.name));
         }
     }
 }

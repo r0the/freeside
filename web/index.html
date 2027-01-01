@@ -244,7 +244,7 @@
                   <div>
                     <p class="eyebrow">Catalog</p>
                     <h1 id="models-title">Models</h1>
-                    <p class="view-description">Configure model aliases, generation defaults, downloads, and LoRAs.</p>
+                    <p class="view-description">Configure model IDs, generation defaults, downloads, and LoRAs.</p>
                   </div>
                   <div class="header-controls">
                     <button id="models-add" class="button button-primary" type="button">Add model</button>
@@ -380,8 +380,6 @@
           <input id="model-id" name="id" placeholder="Optional">
           <label for="model-name">Display name</label>
           <input id="model-name" name="name" placeholder="Model name" required>
-          <label for="model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
-          <input id="model-aliases" name="aliases" placeholder="alias-one, alias-two">
           <label for="model-temperature">Temperature</label>
           <input id="model-temperature" name="temperature" type="number" step="any" min="0" max="2" placeholder="Default">
           <label for="model-top-p">Top P</label>
@@ -420,8 +418,6 @@
           <input id="edit-model-id" name="id" placeholder="OpenAI model id" required>
           <label for="edit-model-name">Display name</label>
           <input id="edit-model-name" name="name" placeholder="Model name" required>
-          <label for="edit-model-aliases">Aliases <span class="label-hint">comma-separated</span></label>
-          <input id="edit-model-aliases" name="aliases" placeholder="alias-one, alias-two">
           <label for="edit-model-temperature">Temperature</label>
           <input id="edit-model-temperature" name="temperature" type="number" step="any" min="0" max="2" placeholder="Default">
           <label for="edit-model-top-p">Top P</label>
