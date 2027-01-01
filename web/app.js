@@ -10,6 +10,7 @@ const state = {
   contextRequest: 0,
   contextLoading: false,
   catalog: null,
+  publicModels: [],
   presets: [],
   logLines: [],
   logAfter: 0,
@@ -209,19 +210,113 @@ function makeDownloadProgress(download) {
   return container;
 }
 
-function memorySummary(memory) {
+function memoryNumber(value) {
+  if (value === undefined || value === null || value === "" || !Number.isFinite(Number(value))) return null;
+  return Math.max(0, Number(value));
+}
+
+function renderMemory(memory) {
+  const container = byId("memory-chart");
+  const summary = byId("memory-summary");
+  container.replaceChildren();
   const samples = Array.isArray(memory?.samples) ? memory.samples : [];
-  if (!samples.length) return "No memory samples yet";
+  if (!samples.length) {
+    summary.textContent = "";
+    container.append(makeElement("div", "empty-state", "No memory data yet (collected once Splash is ready)."));
+    return;
+  }
+
   const latest = samples[samples.length - 1];
-  return {
-    "Current": formatBytes(latest.currentBytes),
-    "Peak": formatBytes(latest.peakBytes),
-    "KV active": formatBytes(latest.kvActiveBytes),
-    "KV allocated": formatBytes(latest.kvAllocatedBytes),
-    "Physical": formatBytes(latest.physicalMemoryBytes),
-    "Pressure": latest.memoryPressure || "normal",
-    "Samples": samples.length,
-  };
+  const current = memoryNumber(latest.currentBytes) ?? 0;
+  const kvActive = memoryNumber(latest.kvActiveBytes);
+  const kvAllocated = memoryNumber(latest.kvAllocatedBytes) ?? kvActive ?? 0;
+  const kv = Math.min(current, kvAllocated);
+  const splashOther = Math.max(0, current - kv);
+  const proxy = memoryNumber(latest.proxyRssBytes) ?? 0;
+  const physical = memoryNumber(latest.physicalMemoryBytes) ?? 0;
+  const host = latest.host && typeof latest.host === "object" ? latest.host : null;
+  const hostReady = Boolean(host) && physical > 0 && [
+    host.freeBytes,
+    host.wiredBytes,
+    host.compressedBytes,
+    host.fileBackedBytes,
+  ].every((value) => memoryNumber(value) !== null);
+  const splashActual = memoryNumber(latest.splashFootprintBytes);
+  let segments;
+  let used;
+
+  if (hostReady && splashActual !== null) {
+    const free = Math.min(physical, (memoryNumber(host.freeBytes) ?? 0) + (memoryNumber(host.speculativeBytes) ?? 0));
+    const cache = Math.min(Math.max(0, physical - free), memoryNumber(host.fileBackedBytes) ?? 0);
+    // Match Activity Monitor: file-backed pages are not counted as used memory.
+    const memoryUsed = Math.max(0, physical - free - cache);
+    const splash = Math.min(memoryUsed, splashActual);
+    const rest = Math.max(0, memoryUsed - splash);
+    used = splash + rest;
+    segments = [
+      { label: "Other apps & system", value: rest, color: "var(--mem-rest)" },
+      { label: "Splash", value: splash, color: "var(--mem-splash)" },
+      { label: "Free", value: Math.max(0, physical - memoryUsed), color: "var(--mem-free)" },
+    ];
+  } else {
+    used = splashOther + kv + proxy;
+    const total = Math.max(physical, used, 1);
+    segments = [
+      { label: "Splash", value: splashOther, color: "var(--mem-splash)" },
+      { label: "KV cache", value: kv, color: "var(--mem-rest)" },
+      { label: "Proxy", value: proxy, color: "var(--mem-rest)" },
+      { label: "Free", value: Math.max(0, total - used), color: "var(--mem-free)" },
+    ];
+  }
+
+  const total = Math.max(physical, used, 1);
+  const percent = (value) => (value / total) * 100;
+  summary.textContent = physical > 0
+    ? `${percent(used).toFixed(1)} % used of ${formatBytes(physical)}`
+    : `${formatBytes(used)} current`;
+
+  const view = makeElement("div", "memory-view");
+  const bar = makeElement("div", "memory-bar");
+  bar.setAttribute("role", "img");
+  bar.setAttribute("aria-label", `Memory usage: ${segments.map((segment) => `${segment.label} ${formatBytes(segment.value)}`).join(", ")}`);
+  for (const segment of segments) {
+    const part = makeElement("span", "memory-seg");
+    part.style.flexBasis = `${percent(segment.value).toFixed(3)}%`;
+    part.style.background = segment.color;
+    part.title = `${segment.label}: ${formatBytes(segment.value)} (${percent(segment.value).toFixed(1)} %)`;
+    bar.append(part);
+  }
+  view.append(bar);
+
+  const legend = makeElement("div", "memory-legend");
+  for (const segment of segments) {
+    const row = makeElement("div", "memory-row");
+    const dot = makeElement("i", "memory-dot");
+    dot.style.background = segment.color;
+    const value = makeElement("span", "memory-value", formatBytes(segment.value));
+    value.title = `${Math.round(segment.value)} Bytes`;
+    row.append(dot, makeElement("span", "memory-label", segment.label), value);
+    legend.append(row);
+  }
+  view.append(legend);
+
+  const totalRow = makeElement("div", "memory-total");
+  totalRow.append(
+    makeElement("span", "memory-total-label", "Total"),
+    makeElement("strong", "", formatBytes(physical > 0 ? physical : used)),
+  );
+  view.append(totalRow);
+
+  const meta = makeElement("div", "memory-meta");
+  if (latest.peakBytes !== undefined && latest.peakBytes !== null) {
+    meta.append(makeElement("span", "", `Peak: ${formatBytes(latest.peakBytes)}`));
+  }
+  if (latest.memoryPressure && String(latest.memoryPressure).toLowerCase() !== "normal") {
+    meta.append(makeElement("span", "", `Memory pressure: ${latest.memoryPressure}`));
+  }
+  if (samples.length > 1) meta.append(makeElement("span", "", `${samples.length} samples`));
+  if (meta.childElementCount) view.append(meta);
+  container.append(view);
 }
 
 function isAdmin() {
@@ -241,7 +336,8 @@ function startPolling() {
     if (state.contextLoading) return;
     if (state.view === "models") {
       state.contextLoading = true;
-      void loadCatalog()
+      const loader = isAdmin() ? loadCatalog : loadPublicModels;
+      void loader()
         .catch((error) => {
           if (state.view === "models") setStatus(error.message);
         })
@@ -262,6 +358,7 @@ function showLogin() {
   state.user = null;
   state.messages = [];
   state.catalog = null;
+  state.publicModels = [];
   state.lastStatus = null;
   state.logLines = [];
   state.logAfter = 0;
@@ -289,7 +386,7 @@ function showApp(user) {
   byId("logout-button").hidden = false;
   byId("current-user").textContent = state.user.name;
   byId("current-roles").textContent = state.user.roles.join(" · ");
-  byId("models-tab").hidden = !isAdmin();
+  byId("models-tab").hidden = false;
   byId("admin-tab").hidden = !isAdmin();
   showView("chat");
   setStatus("");
@@ -299,8 +396,18 @@ function showApp(user) {
 }
 
 function showView(view) {
-  if ((view === "models" || view === "admin") && !isAdmin()) view = "chat";
+  if (view === "admin" && !isAdmin()) view = "chat";
   state.view = view;
+  if (view === "models") {
+    const admin = isAdmin();
+    byId("models-add").hidden = !admin;
+    byId("removed-models-panel").hidden = !admin;
+    byId("lora-panel").hidden = true;
+    byId("catalog-title").textContent = admin ? "Model catalog" : "Available models";
+    byId("models-description").textContent = admin
+      ? "Configure model IDs, generation defaults, downloads, and LoRAs."
+      : "Locally available models and their capabilities from /v1/models.";
+  }
   state.contextRequest += 1;
   state.contextLoading = false;
   stopPolling();
@@ -431,28 +538,187 @@ function addBadge(parent, text, tone = "") {
   parent.append(makeElement("span", `badge${tone ? ` badge-${tone}` : ""}`, text));
 }
 
-function renderRequestGroup(container, title, value, count) {
-  const group = makeElement("div", "request-group");
-  group.append(makeElement("h3", "", title));
-  if (Array.isArray(value)) {
-    if (value.length === 0) {
-      group.append(makeElement("p", "panel-caption", "None"));
-    } else {
-      const list = makeElement("div", "request-lists");
-      for (const requestValue of value) {
-        const item = makeElement("div", "request-item");
-        appendValue(item, requestValue);
-        list.append(item);
-      }
-      group.append(list);
-    }
-  } else if (value !== undefined && value !== null && typeof value === "object") {
-    appendValue(group, value);
-  } else {
-    const amount = count ?? value;
-    group.append(makeElement("p", "panel-caption", amount === undefined ? "—" : `${amount} request(s)`));
+const CAPABILITY_PATHS = {
+  context: ["M4 7h16", "M4 12h10", "M4 17h16"],
+  input: ["M5 12h14", "M13 6l6 6-6 6"],
+  output: ["M19 12H5", "M11 6l-6 6 6 6"],
+  reasoning: ["M9 18h6", "M10 21h4", "M12 3a6 6 0 0 0-4 10.5V16h8v-2.5A6 6 0 0 0 12 3Z"],
+  parameters: ["M4 7h16", "M4 17h16", "M8 4v6", "M16 14v6"],
+  completion: ["M4 5h16v14H4z", "M8 9h8", "M8 13h5"],
+};
+
+function capabilityIcon(kind) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "capability-icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const path of CAPABILITY_PATHS[kind] || CAPABILITY_PATHS.context) {
+    const element = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    element.setAttribute("d", path);
+    svg.append(element);
   }
-  container.append(group);
+  return svg;
+}
+
+function capabilityItems(model) {
+  const stored = model.capabilities && typeof model.capabilities === "object" ? model.capabilities : {};
+  const architecture = model.architecture && typeof model.architecture === "object" ? model.architecture : {};
+  const reasoning = model.reasoning ?? stored.reasoning ?? null;
+  const modalityParts = String(architecture.modality || "").split("->");
+  const inputModalities = architecture.input_modalities || stored.inputModalities || stored.input_modalities
+    || (modalityParts[0] ? modalityParts[0].split("+") : []);
+  const outputModalities = architecture.output_modalities
+    || (modalityParts[1] ? modalityParts[1].split("+") : []);
+  const contextLength = model.context_length ?? model.top_provider?.context_length
+    ?? stored.contextLength ?? stored.context_length;
+  const maxCompletionTokens = model.top_provider?.max_completion_tokens ?? model.maxCompletionTokens;
+  const items = [];
+  const add = (kind, label, value) => {
+    if (value !== undefined && value !== null && value !== "" && (!Array.isArray(value) || value.length)) {
+      items.push({ kind, label, value: Array.isArray(value) ? value.join(", ") : String(value) });
+    }
+  };
+
+  add("context", "Context", contextLength == null ? null : `${formatTokens(contextLength)} tokens`);
+  add("input", "Input", inputModalities.length ? inputModalities.join(" + ") : null);
+  add("output", "Output", outputModalities.length ? outputModalities.join(" + ") : null);
+
+  if (reasoning && typeof reasoning === "object") {
+    const parts = [];
+    if (reasoning.mandatory) parts.push("Mandatory");
+    if (reasoning.default_enabled ?? reasoning.defaultEnabled) parts.push("Default on");
+    const efforts = reasoning.supported_efforts || reasoning.supportedEfforts || [];
+    if (efforts.length) parts.push(`Efforts: ${efforts.join(", ")}`);
+    const defaultEffort = reasoning.default_effort || reasoning.defaultEffort;
+    if (defaultEffort) parts.push(`Default effort: ${defaultEffort}`);
+    add("reasoning", "Reasoning", parts.length ? parts.join(" · ") : "Available");
+  }
+  add("parameters", "Parameters", model.supported_parameters || []);
+  add("completion", "Max completion", maxCompletionTokens == null ? null : `${formatTokens(maxCompletionTokens)} tokens`);
+  return items;
+}
+
+function makeCapabilities(model) {
+  const section = makeElement("section", "capabilities");
+  section.append(makeElement("h4", "", "Capabilities"));
+  const items = capabilityItems(model);
+  if (!items.length) {
+    section.append(makeElement("p", "capability-empty", "No capabilities reported."));
+    return section;
+  }
+  const grid = makeElement("div", "capability-grid");
+  for (const item of items) {
+    const entry = makeElement("div", "capability-item");
+    const icon = makeElement("span", "capability-icon-wrap");
+    icon.append(capabilityIcon(item.kind));
+    const copy = makeElement("span", "capability-copy");
+    copy.append(
+      makeElement("span", "capability-label", item.label),
+      makeElement("span", "capability-value", item.value),
+    );
+    entry.append(icon, copy);
+    grid.append(entry);
+  }
+  section.append(grid);
+  return section;
+}
+
+function makeQueryPrefill(request) {
+  const container = makeElement("div", "prefill-content");
+  if (!request.streaming) {
+    container.textContent = "—";
+    return container;
+  }
+  if (request.prefillStage === "decoding") {
+    const track = makeElement("div", "download-progress-track prefill-bar");
+    const bar = makeElement("div", "download-progress-bar");
+    bar.style.width = "100%";
+    track.append(bar);
+    container.append(track, makeElement("small", "prefill-meta", `Decoding${request.ttftMs != null ? ` · TTFT ${formatDuration(request.ttftMs)}` : ""}`));
+    return container;
+  }
+
+  const rawPercent = Number(request.prefillPercent);
+  const hasPercent = request.prefillPercent !== undefined && request.prefillPercent !== null && Number.isFinite(rawPercent);
+  const percent = hasPercent ? Math.min(100, Math.max(0, rawPercent)) : null;
+  const track = makeElement("div", `download-progress-track prefill-bar${percent === null ? " download-progress-indeterminate" : ""}`);
+  const bar = makeElement("div", "download-progress-bar");
+  if (percent !== null) bar.style.width = `${percent}%`;
+  track.append(bar);
+  const parts = [];
+  if (percent !== null) parts.push(`${Math.round(percent)} %`);
+  if (request.prefillContextTokens != null) {
+    parts.push(`${request.prefillEstimated ? "≈" : ""}${formatTokens(request.prefillContextTokens)} tok`);
+  }
+  if (request.prefillTokPerSec != null) parts.push(formatRate(request.prefillTokPerSec));
+  if (percent !== null && request.prefillEtaMs != null && request.prefillEtaMs > 0) {
+    parts.push(`ETA ${formatDuration(request.prefillEtaMs)}`);
+  }
+  container.append(track, makeElement("small", "prefill-meta", parts.length ? parts.join(" · ") : "Prefilling …"));
+  return container;
+}
+
+function renderActiveQueries(proxy) {
+  const container = byId("request-lists");
+  container.replaceChildren();
+  const active = Array.isArray(proxy.active) ? proxy.active : [];
+  const queued = Array.isArray(proxy.queued) ? proxy.queued : [];
+  const activeCount = proxy.activeRequests ?? active.length;
+  const queuedCount = proxy.queuedRequests ?? queued.reduce((sum, group) => sum + (Number(group.count) || 0), 0);
+  byId("request-count").textContent = `${activeCount} active · ${queuedCount} queued`;
+
+  if (!active.length) {
+    container.append(makeElement("div", "empty-state", "No active queries."));
+  } else {
+    const wrap = makeElement("div", "table-wrap");
+    const table = makeElement("table", "data-table query-table");
+    const head = makeElement("thead");
+    const headRow = makeElement("tr");
+    for (const label of ["Request", "Model", "Path", "Tokens in", "Cached", "Prefill", "Effort", "Duration"]) {
+      headRow.append(makeElement("th", "", label));
+    }
+    head.append(headRow);
+    const body = makeElement("tbody");
+    for (const request of active) {
+      const row = makeElement("tr");
+      const requestNumber = request.splashRequest ?? request.id;
+      row.append(makeElement("td", "", requestNumber === undefined || requestNumber === null ? "—" : `#${requestNumber}`));
+      row.append(makeElement("td", "", request.model || request.modelKey || "—"));
+      const path = makeElement("td");
+      path.append(makeElement("code", "", request.path || "/"));
+      row.append(path);
+      row.append(makeElement("td", "", formatTokens(request.tokensIn)));
+      row.append(makeElement("td", "", formatTokens(request.cachedTokens)));
+      const prefill = makeElement("td", "prefill-cell");
+      prefill.append(makeQueryPrefill(request));
+      row.append(prefill);
+      row.append(makeElement("td", "", request.effort && request.effort !== "absent" ? request.effort : "—"));
+      const startedMs = Date.parse(request.startedAt);
+      const duration = Number.isFinite(startedMs)
+        ? Math.max(Number(request.durationMs) || 0, Date.now() - startedMs)
+        : request.durationMs;
+      row.append(makeElement("td", "", formatDuration(duration)));
+      body.append(row);
+    }
+    table.append(head, body);
+    wrap.append(table);
+    container.append(wrap);
+  }
+
+  if (queued.length) {
+    const queue = makeElement("div", "queued-queries");
+    queue.append(makeElement("strong", "", "Queued"));
+    for (const group of queued) {
+      const oldest = group.oldestWaitMs ? ` · oldest ${formatDuration(group.oldestWaitMs)}` : "";
+      queue.append(makeElement("div", "queued-query", `${Number(group.count) || 0}× ${group.model || group.modelKey || "—"}${oldest}`));
+    }
+    container.append(queue);
+  }
 }
 
 function renderDependencies(data) {
@@ -544,19 +810,9 @@ function renderStatus(data) {
     makeSummaryCard("Uptime", formatUptime(proxy.uptimeMs), proxy.proxyStartedAt ? `Started ${formatDate(proxy.proxyStartedAt)}` : ""),
   );
 
-  renderDefinitionList(byId("status-details"), {
-    Version: proxy.version,
-    Phase: proxy.phase,
-    "Default model": proxy.defaultModel,
-    "Control enabled": proxy.controlEnabled === undefined ? undefined : (proxy.controlEnabled ? "yes" : "no"),
-    Upstream: data?.upstream,
-    Memory: memorySummary(data?.memory),
-  });
-
-  const requests = byId("request-lists");
-  requests.replaceChildren();
-  renderRequestGroup(requests, "Active", proxy.active, proxy.activeRequests);
-  renderRequestGroup(requests, "Queued", proxy.queued, proxy.queuedRequests);
+  renderMemory(data?.memory || proxy.memory);
+  renderActiveQueries(proxy);
+  renderStatistics(data || {}, "status");
 
   if (data?.dependencies) renderDependencies(data.dependencies);
 
@@ -582,11 +838,11 @@ async function loadDependencies() {
   renderDependencies(data || {});
 }
 
-function renderByModelTable(byModel) {
-  const body = byId("stats-model-table");
+function renderByModelTable(byModel, bodyId = "stats-model-table", totals = null) {
+  const body = byId(bodyId);
   body.replaceChildren();
   const entries = Object.entries(byModel && typeof byModel === "object" ? byModel : {})
-    .filter(([, totals]) => totals && typeof totals === "object")
+    .filter(([, aggregate]) => aggregate && typeof aggregate === "object")
     .sort((left, right) => (Number(right[1].requests) || 0) - (Number(left[1].requests) || 0));
   if (entries.length === 0) {
     const row = makeElement("tr");
@@ -596,24 +852,26 @@ function renderByModelTable(byModel) {
     body.append(row);
     return;
   }
-  for (const [name, totals] of entries) {
-    const row = makeElement("tr");
+  const appendRow = (name, aggregate, className = "") => {
+    const row = makeElement("tr", className);
     row.append(makeElement("td", "", name));
-    row.append(makeElement("td", "", formatTokens(totals.requests ?? 0)));
-    row.append(makeElement("td", "", formatTokens(totals.tokensIn)));
-    row.append(makeElement("td", "", formatTokens(totals.tokensOut)));
-    row.append(makeElement("td", "", formatDuration(totals.ttftAvgMs)));
-    row.append(makeElement("td", "", formatRate(totals.prefillTokPerSec)));
-    row.append(makeElement("td", "", formatRate(totals.decodeTokPerSec)));
-    row.append(makeElement("td", "", formatDuration(totals.avgDurationMs)));
+    row.append(makeElement("td", "", formatTokens(aggregate.requests ?? 0)));
+    row.append(makeElement("td", "", formatTokens(aggregate.tokensIn)));
+    row.append(makeElement("td", "", formatTokens(aggregate.tokensOut)));
+    row.append(makeElement("td", "", formatDuration(aggregate.ttftAvgMs)));
+    row.append(makeElement("td", "", formatRate(aggregate.prefillTokPerSec)));
+    row.append(makeElement("td", "", formatRate(aggregate.decodeTokPerSec)));
+    row.append(makeElement("td", "", formatDuration(aggregate.avgDurationMs)));
     body.append(row);
-  }
+  };
+  for (const [name, aggregate] of entries) appendRow(name, aggregate);
+  if (totals && typeof totals === "object") appendRow("Total", totals, "total-row");
 }
 
-function renderModelStarts(starts) {
-  const body = byId("stats-model-starts-table");
+function renderModelStarts(starts, bodyId = "stats-model-starts-table", limit = 10) {
+  const body = byId(bodyId);
   body.replaceChildren();
-  const list = Array.isArray(starts) ? starts.slice(0, 10) : [];
+  const list = Array.isArray(starts) ? starts.slice(0, limit) : [];
   if (list.length === 0) {
     const row = makeElement("tr");
     const cell = makeElement("td", "", "No model starts recorded yet.");
@@ -637,16 +895,71 @@ function renderModelStarts(starts) {
   }
 }
 
-function renderStatistics(data) {
-  const stats = data?.stats && typeof data.stats === "object" ? data.stats : (data || {});
+function formatPercentRatio(value) {
+  if (value === undefined || value === null || !Number.isFinite(Number(value))) return "—";
+  const number = Number(value);
+  return `${(number <= 1 ? number * 100 : number).toFixed(1)} %`;
+}
+
+function renderUpstreamStats(upstream) {
+  const container = byId("upstream-stats");
+  container.replaceChildren();
+  if (!upstream || typeof upstream !== "object") {
+    container.append(makeElement("div", "empty-state", "Splash is not ready – no engine statistics available."));
+    return;
+  }
+  const items = [];
+  const add = (label, value, formatter = formatValue) => {
+    if (value !== undefined && value !== null && value !== "") items.push({ label, value: formatter(value) });
+  };
+  const requests = upstream.requests;
+  if (requests && typeof requests === "object") {
+    add("Submitted to Splash", requests.submitted);
+    add("Completed by Splash", requests.completed);
+    add("Splash timeouts", requests.timed_out);
+  }
+  const metrics = upstream.metrics;
+  if (metrics && typeof metrics === "object") {
+    add("TTFT p50", metrics.ttft_ms?.p50, (value) => `${Number(value).toFixed(1)} ms`);
+    add("TTFT p95", metrics.ttft_ms?.p95, (value) => `${Number(value).toFixed(1)} ms`);
+    add("ITL p50", metrics.itl_ms?.p50, (value) => `${Number(value).toFixed(1)} ms`);
+    add("Decode tok/s", metrics.decode_tokens_per_second, formatRate);
+    add("Prefill tok/s", metrics.prefill_tokens_per_second, formatRate);
+    add("Draft acceptance", metrics.draft_acceptance_rate, formatPercentRatio);
+  }
+  const cache = upstream.cache;
+  if (cache && typeof cache === "object") {
+    add("Cache hit rate", cache.token_hit_rate, formatPercentRatio);
+    add("Cache hits", cache.hits, formatTokens);
+  }
+  const memory = upstream.memory_actual;
+  if (memory && typeof memory === "object") {
+    add("Memory current", memory.current_bytes, formatBytes);
+    add("Memory peak", memory.peak_bytes, formatBytes);
+  }
+  add("KV active", upstream.kv?.active_bytes, formatBytes);
+  add("Decoding", upstream.scheduler?.decoding);
+  add("Prefilling", upstream.scheduler?.prefill);
+  if (!items.length) {
+    container.append(makeElement("div", "empty-state", "No detailed Splash statistics available."));
+    return;
+  }
+  for (const item of items) container.append(makeSummaryCard(item.label, item.value));
+}
+
+function renderStatistics(data, target = "statistics") {
+  const stats = data?.stats && typeof data.stats === "object"
+    ? data.stats
+    : (data?.proxy?.stats && typeof data.proxy.stats === "object" ? data.proxy.stats : (data || {}));
   const sessionTotals = stats.session?.totals || {};
-  const range = state.statsRange;
+  const isStatus = target === "status";
+  const range = isStatus ? state.statusRange : state.statsRange;
   const rangeStats = range === "session" ? stats.session : stats.overall;
   const rangeTotals = rangeStats?.totals || {};
   const last = stats.lastGeneration;
-  const proxy = state.lastStatus?.proxy || {};
+  const proxy = (isStatus ? data?.proxy : state.lastStatus?.proxy) || state.lastStatus?.proxy || {};
 
-  const summary = byId("stats-summary");
+  const summary = byId(isStatus ? "status-stats-summary" : "stats-summary");
   summary.replaceChildren();
   summary.append(
     makeSummaryCard("Requests (session)", sessionTotals.requests ?? 0),
@@ -680,8 +993,17 @@ function renderStatistics(data) {
     ),
   );
 
-  renderByModelTable(rangeStats?.byModel);
-  renderModelStarts(stats.modelStarts);
+  renderByModelTable(
+    rangeStats?.byModel,
+    isStatus ? "status-stats-model-table" : "stats-model-table",
+    rangeStats?.totals,
+  );
+  renderModelStarts(
+    stats.modelStarts,
+    isStatus ? "status-model-starts-table" : "stats-model-starts-table",
+    isStatus ? 3 : 10,
+  );
+  if (isStatus) renderUpstreamStats(data?.upstream);
 }
 
 async function loadStatistics() {
@@ -737,7 +1059,18 @@ async function loadCatalog() {
   updateChatModelOptions();
 }
 
+async function loadPublicModels() {
+  const data = await request("/v1/models");
+  state.publicModels = Array.isArray(data?.data) ? data.data : [];
+  renderPublicModels();
+  updateChatModelOptions();
+}
+
 async function loadModels() {
+  if (!isAdmin()) {
+    await loadPublicModels();
+    return;
+  }
   const [catalogResult, presetResult] = await Promise.allSettled([getCatalog(), getPresets()]);
   if (catalogResult.status === "rejected") throw catalogResult.reason;
   state.catalog = normalizeCatalog(catalogResult.value);
@@ -854,7 +1187,8 @@ function renderPresetVariants() {
 function updateChatModelOptions() {
   const list = byId("chat-model-options");
   list.replaceChildren();
-  for (const model of state.catalog?.models || []) {
+  const models = isAdmin() ? (state.catalog?.models || []) : state.publicModels;
+  for (const model of models) {
     const values = [model.id, model.name].filter(Boolean);
     for (const value of new Set(values)) {
       const option = document.createElement("option");
@@ -865,7 +1199,35 @@ function updateChatModelOptions() {
   }
 }
 
+function renderPublicModels() {
+  const models = state.publicModels;
+  const list = byId("model-list");
+  list.replaceChildren();
+  byId("catalog-meta").textContent = `${models.length} available model(s) · /v1/models`;
+  byId("removed-model-list").replaceChildren();
+  if (!models.length) {
+    list.append(makeElement("div", "empty-state", "No locally available models reported by /v1/models."));
+    return;
+  }
+  for (const model of models) {
+    const card = makeElement("article", "model-card public-model-card");
+    const header = makeElement("div", "model-card-header");
+    const identity = makeElement("div");
+    identity.append(makeElement("h3", "", modelName(model)));
+    identity.append(makeElement("p", "", `Model ID: ${model.id || "—"}`));
+    const badges = makeElement("div", "model-badges");
+    addBadge(badges, "Available", "success");
+    header.append(identity, badges);
+    card.append(header, makeCapabilities(model));
+    list.append(card);
+  }
+}
+
 function renderCatalog() {
+  if (!isAdmin()) {
+    renderPublicModels();
+    return;
+  }
   const catalog = state.catalog || normalizeCatalog(null);
   const list = byId("model-list");
   list.replaceChildren();
@@ -897,9 +1259,7 @@ function renderCatalog() {
     const meta = makeElement("div", "model-meta");
     if (model.generationDefaults) meta.append(makeElement("div", "", `Generation: ${formatValue(model.generationDefaults)}`));
     if (model.lora) meta.append(makeElement("div", "", `LoRA: ${formatValue(model.lora)}`));
-    if (model.capabilities) meta.append(makeElement("div", "", `Splash capabilities: ${formatValue(model.capabilities)}`));
-    if (model.maxCompletionTokens) meta.append(makeElement("div", "", `Max completion tokens: ${model.maxCompletionTokens}`));
-    card.append(meta);
+    card.append(meta, makeCapabilities(model));
 
     const actions = makeElement("div", "model-actions");
     const addAction = (label, action, style = "button-secondary", disabled = false, title = "") => {

@@ -17,6 +17,9 @@
   --warning: #a86612;
   --warning-soft: #fff6e8;
   --shadow: 0 12px 35px rgba(23, 32, 51, 0.07);
+  --mem-splash: #ef5a4f;
+  --mem-rest: #55c2f2;
+  --mem-free: #dfe3e8;
   --radius: 16px;
 }
 
@@ -1032,6 +1035,235 @@ input[type="checkbox"] {
   font-family: "SFMono-Regular", Consolas, monospace;
   font-size: 0.78rem;
   overflow-wrap: anywhere;
+}
+
+.status-subheading {
+  margin: 1.25rem 0 0.65rem;
+}
+
+.status-subheading h3 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.upstream-details {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.upstream-details summary {
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.upstream-details .summary-grid {
+  margin-top: 1rem;
+}
+
+.data-table tr.total-row td {
+  background: var(--surface-muted);
+  font-weight: 700;
+}
+
+.query-table {
+  min-width: 700px;
+}
+
+.query-table code {
+  display: inline-block;
+  max-width: 280px;
+  padding: 0.15rem 0.35rem;
+  border-radius: 5px;
+  background: var(--surface-muted);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.prefill-cell {
+  min-width: 150px;
+}
+
+.prefill-content {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.prefill-bar {
+  height: 7px;
+}
+
+.prefill-meta {
+  color: var(--muted);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.queued-queries {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.85rem;
+  padding: 0.75rem;
+  border-radius: 10px;
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 0.78rem;
+}
+
+.queued-query {
+  overflow-wrap: anywhere;
+}
+
+.memory-view {
+  display: grid;
+  max-width: 650px;
+  gap: 14px;
+}
+
+.memory-bar {
+  display: flex;
+  height: 22px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--mem-free);
+}
+
+.memory-seg {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.memory-legend {
+  display: grid;
+  gap: 6px;
+}
+
+.memory-row {
+  display: grid;
+  grid-template-columns: 13px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.85rem;
+}
+
+.memory-dot {
+  display: block;
+  width: 13px;
+  height: 13px;
+  border-radius: 4px;
+}
+
+.memory-label {
+  color: var(--muted);
+}
+
+.memory-value {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.memory-total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 0.85rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.memory-total-label {
+  padding-left: 23px;
+}
+
+.memory-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.capabilities {
+  margin-top: 0.9rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border);
+}
+
+.capabilities h4 {
+  margin-bottom: 0.65rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.capability-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+  gap: 0.55rem;
+}
+
+.capability-item {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+
+.capability-icon-wrap {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--primary-soft);
+  color: var(--primary-dark);
+}
+
+.capability-icon {
+  width: 18px;
+  height: 18px;
+}
+
+.capability-copy {
+  display: grid;
+  min-width: 0;
+  gap: 0.1rem;
+}
+
+.capability-label {
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.capability-value {
+  font-size: 0.78rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.capability-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.public-model-card .model-meta {
+  margin-bottom: 0;
 }
 
 .stats-details .panel {

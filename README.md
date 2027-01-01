@@ -4,9 +4,10 @@ Freeside is a Rust-based model router for Splash with a JavaScript web interface
 It provides HTTP, SQLite persistence, role-based access, an OpenAI-compatible
 chat endpoint, and administration APIs for users, API keys, and models.
 
-The web GUI includes live status, per-model and time-range statistics, Splash
-logs, dependency information, chat, user/API-key administration, and full model
-catalog management (add from curated presets and edit via dialogs, including
+The web GUI includes live status with memory, active/queued queries, per-model
+and time-range statistics, Splash logs, dependency information, a read-only
+models overview for non-admin users, chat, user/API-key administration, and full
+model catalog management (add from curated presets and edit via dialogs, including
 OpenAI model ID, name, generation defaults, LoRA settings, max completion
 tokens, and default selection; models can only be added from the curated preset catalog
 (model family → variant, ordered by quantization type; the format is selected
@@ -48,7 +49,9 @@ carries the internal `key`.
 - `top_provider`: `context_length`, `max_completion_tokens`
 
 Capabilities come from Splash's `/v1/models` response for the loaded model and
-are cached per catalog model. `maxCompletionTokens` is an optional per-model
+are cached per catalog model. The read-only `/v1/models` endpoint is available
+to `admin`, `api`, and `chat` principals; it exposes only locally available
+models and their public metadata. `maxCompletionTokens` is an optional per-model
 catalog setting (editable in the web GUI) and is published as
 `top_provider.max_completion_tokens`. Unknown fields are omitted.
 
@@ -90,8 +93,8 @@ child process and is not persisted in the repository or database.
 ## Roles
 
 - `admin`: all functions, including user, API-key, and model administration.
-- `api`: OpenAI-compatible API access, chat, status, and statistics.
-- `chat`: GUI chat, status, and statistics.
+- `api`: OpenAI-compatible API access, chat, status, statistics, and the public models overview.
+- `chat`: GUI chat, status, statistics, and the read-only models overview.
 
 Browser sessions use `HttpOnly` and `SameSite=Lax` cookies. Passwords are
 hashed with Argon2; API keys and session tokens are stored only as hashes.

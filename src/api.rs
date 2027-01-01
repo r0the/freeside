@@ -598,7 +598,9 @@ async fn public_models(
     Extension(manager): Extension<Arc<SplashManager>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_role(&pool, &headers, Role::Api).await?;
+    // Model metadata is read-only and is also needed by the chat GUI. Admin
+    // catalog and mutation endpoints remain protected by Role::Admin.
+    require_role(&pool, &headers, Role::Chat).await?;
     if let Some((key, capabilities)) = manager.fetch_upstream_model_capabilities().await {
         let current = catalog::get(&pool, &key).await.ok().flatten();
         let changed = current
@@ -1185,6 +1187,63 @@ mod tests {
             stats,
         ));
         let _router = router(pool, manager);
+    }
+
+    #[tokio::test]
+    async fn public_models_allows_chat_role() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::init(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (username, password_hash) VALUES (?, ?)")
+            .bind("chat-user")
+            .bind("not-used")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let user_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = ?")
+            .bind("chat-user")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_roles (user_id, role) VALUES (?, ?)")
+            .bind(user_id)
+            .bind("chat")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let token = "chat-test-token";
+        sqlx::query("INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (?, ?, ?)")
+            .bind(user_id)
+            .bind(crate::auth::hash_token(token))
+            .bind(crate::auth::unix_time().unwrap() + 3600)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let stats = Arc::new(crate::stats::Stats::load(pool.clone()).await);
+        let manager = Arc::new(SplashManager::new(
+            pool.clone(),
+            crate::splash::SplashConfig {
+                command: "splash".into(),
+                port: 18001,
+                api_key: "test-key".into(),
+                start_timeout: std::time::Duration::from_secs(1),
+                shutdown_timeout: std::time::Duration::from_secs(1),
+            },
+            stats,
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("freeside_session={token}")).unwrap(),
+        );
+
+        let response = public_models(State(pool), Extension(manager), headers)
+            .await
+            .unwrap();
+        assert_eq!(response.0["object"], "list");
     }
 
     #[test]

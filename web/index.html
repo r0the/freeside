@@ -125,12 +125,12 @@
 
                 <div id="status-summary" class="summary-grid"></div>
 
-                <section class="panel" aria-labelledby="runtime-title">
+                <section class="panel" aria-labelledby="memory-title">
                   <div class="panel-heading">
-                    <h2 id="runtime-title">Runtime</h2>
-                    <span class="panel-caption">Upstream &amp; memory</span>
+                    <h2 id="memory-title">Memory usage</h2>
+                    <span id="memory-summary" class="panel-caption"></span>
                   </div>
-                  <div id="status-details" class="value-list"></div>
+                  <div id="memory-chart"></div>
                 </section>
 
                 <div class="dashboard-grid">
@@ -143,12 +143,55 @@
                   </section>
                   <section class="panel" aria-labelledby="requests-title">
                     <div class="panel-heading">
-                      <h2 id="requests-title">Requests</h2>
-                      <span class="panel-caption">Active &amp; queued</span>
+                      <h2 id="requests-title">Active queries</h2>
+                      <span id="request-count" class="panel-caption">Active &amp; queued</span>
                     </div>
                     <div id="request-lists" class="request-lists"></div>
                   </section>
                 </div>
+
+                <section class="panel" aria-labelledby="status-stats-title">
+                  <div class="panel-heading">
+                    <h2 id="status-stats-title">Statistics &amp; timings</h2>
+                    <span class="panel-caption">Selected range</span>
+                  </div>
+                  <div id="status-stats-summary" class="summary-grid"></div>
+                  <div class="panel-heading status-subheading">
+                    <h3 id="status-model-stats-title">By model</h3>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>Model</th>
+                          <th>Requests</th>
+                          <th>Tokens in</th>
+                          <th>Tokens out</th>
+                          <th>TTFT avg</th>
+                          <th>Prefill tok/s</th>
+                          <th>Decode tok/s</th>
+                          <th>Avg duration</th>
+                        </tr>
+                      </thead>
+                      <tbody id="status-stats-model-table"></tbody>
+                    </table>
+                  </div>
+                  <div class="panel-heading status-subheading">
+                    <h3 id="status-model-starts-title">Recent model starts</h3>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr><th>Time</th><th>Model</th><th>Result</th><th>Duration</th><th>Error</th></tr>
+                      </thead>
+                      <tbody id="status-model-starts-table"></tbody>
+                    </table>
+                  </div>
+                  <details class="upstream-details">
+                    <summary>Splash engine</summary>
+                    <div id="upstream-stats" class="summary-grid"></div>
+                  </details>
+                </section>
 
                 <section class="panel log-panel" aria-labelledby="splash-log-title">
                   <div class="panel-heading log-heading">
@@ -235,7 +278,7 @@
                   <div>
                     <p class="eyebrow">Catalog</p>
                     <h1 id="models-title">Models</h1>
-                    <p class="view-description">Configure model IDs, generation defaults, downloads, and LoRAs.</p>
+                    <p id="models-description" class="view-description">Configure model IDs, generation defaults, downloads, and LoRAs.</p>
                   </div>
                   <div class="header-controls">
                     <button id="models-add" class="button button-primary" type="button">Add model</button>
