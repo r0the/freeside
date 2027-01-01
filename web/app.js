@@ -216,6 +216,18 @@ function startPolling() {
   stopPolling();
   state.pollTimer = window.setInterval(() => {
     if (state.contextLoading) return;
+    if (state.view === "models") {
+      state.contextLoading = true;
+      void loadCatalog()
+        .catch((error) => {
+          if (state.view === "models") setStatus(error.message);
+        })
+        .finally(() => {
+          state.contextLoading = false;
+        });
+      return;
+    }
+    if (state.view !== "status" && state.view !== "statistics") return;
     void refreshContext().catch((error) => {
       if (state.view === "status" || state.view === "statistics") setStatus(error.message);
     });
@@ -285,6 +297,7 @@ function showView(view) {
     startPolling();
   } else if (view === "models") {
     void loadModels().catch((error) => setStatus(error.message));
+    startPolling();
   } else if (view === "admin") {
     void loadAdmin().catch((error) => setStatus(error.message));
   }
@@ -555,7 +568,6 @@ function renderStatus(data) {
     "Control enabled": proxy.controlEnabled === undefined ? undefined : (proxy.controlEnabled ? "yes" : "no"),
     Upstream: data?.upstream,
     Memory: memorySummary(data?.memory),
-    "Proxy statistics": proxy.stats,
   });
 
   const requests = byId("request-lists");
@@ -687,23 +699,6 @@ function renderStatistics(data) {
 
   renderByModelTable(rangeStats?.byModel);
   renderModelStarts(stats.modelStarts);
-
-  const details = byId("stats-details");
-  details.replaceChildren();
-  const sections = [
-    ["Session", stats.session],
-    ["Selected range", rangeStats],
-    ["Last generation", stats.lastGeneration],
-  ];
-  for (const [label, value] of sections) {
-    const panel = makeElement("section", "panel");
-    panel.append(makeElement("h2", "", label));
-    const values = makeElement("div", "value-list");
-    values.style.marginTop = "1rem";
-    appendValue(values, value);
-    panel.append(values);
-    details.append(panel);
-  }
 }
 
 async function loadStatistics() {
@@ -750,6 +745,13 @@ async function getPresets() {
     if (error.status === 404) return { models: [] };
     throw error;
   }
+}
+
+async function loadCatalog() {
+  const data = await getCatalog();
+  state.catalog = normalizeCatalog(data);
+  renderCatalog();
+  updateChatModelOptions();
 }
 
 async function loadModels() {

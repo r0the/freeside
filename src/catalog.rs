@@ -194,12 +194,15 @@ pub async fn ensure_default_from_env(pool: &SqlitePool) -> Result<()> {
         .fetch_one(pool)
         .await?;
     if count == 0 {
-        sqlx::query("INSERT INTO models (key, id, name, is_default) VALUES (?, ?, ?, 1)")
-            .bind("model-1")
-            .bind(&model)
-            .bind(&model)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO models (key, id, name, is_default, created_at) VALUES (?, ?, ?, 1, ?)",
+        )
+        .bind("model-1")
+        .bind(&model)
+        .bind(&model)
+        .bind(crate::stats::now_iso())
+        .execute(pool)
+        .await?;
     }
     Ok(())
 }
@@ -338,8 +341,9 @@ pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Re
             .await?;
     }
     sqlx::query(
-        "INSERT INTO models (key, id, name, is_default, generation_defaults, lora)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO models
+         (key, id, name, is_default, generation_defaults, lora, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&key)
     .bind(&input.id)
@@ -347,6 +351,7 @@ pub async fn add(pool: &SqlitePool, input: ModelInput, make_default: bool) -> Re
     .bind(if is_default { 1 } else { 0 })
     .bind(&generation_defaults)
     .bind(&lora)
+    .bind(crate::stats::now_iso())
     .execute(&mut *transaction)
     .await?;
     for alias in &input.aliases {
@@ -499,6 +504,7 @@ pub async fn remove(
     }))
 }
 
+#[allow(dead_code)]
 pub fn rewrite_model_body(body: &[u8], key: &str) -> Result<Vec<u8>> {
     rewrite_model_body_with_defaults(body, key, None)
 }
@@ -579,6 +585,26 @@ mod tests {
         let rewritten = rewrite_model_body(br#"{"model":"alias","messages":[]}"#, &model.key)?;
         let value: serde_json::Value = serde_json::from_slice(&rewritten)?;
         assert_eq!(value["model"], "model-1");
+        Ok(())
+    }
+
+    #[test]
+    fn applies_generation_defaults_without_overriding_explicit_values() -> Result<()> {
+        let defaults = GenerationDefaults {
+            temperature: Some(0.7),
+            top_p: Some(0.9),
+            top_k: Some(40),
+        };
+        let rewritten = rewrite_model_body_with_defaults(
+            br#"{"model":"alias","temperature":0.2,"messages":[]}"#,
+            "model-1",
+            Some(&defaults),
+        )?;
+        let value: serde_json::Value = serde_json::from_slice(&rewritten)?;
+        assert_eq!(value["model"], "model-1");
+        assert_eq!(value["temperature"], 0.2);
+        assert_eq!(value["top_p"], 0.9);
+        assert_eq!(value["top_k"], 40);
         Ok(())
     }
 

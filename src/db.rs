@@ -40,7 +40,10 @@ pub async fn init(pool: &SqlitePool) -> Result<()> {
             key TEXT PRIMARY KEY,
             id TEXT NOT NULL,
             name TEXT NOT NULL UNIQUE,
-            is_default INTEGER NOT NULL DEFAULT 0
+            is_default INTEGER NOT NULL DEFAULT 0,
+            generation_defaults TEXT,
+            lora TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
         "CREATE TABLE IF NOT EXISTS model_aliases (
             model_key TEXT NOT NULL REFERENCES models(key) ON DELETE CASCADE,

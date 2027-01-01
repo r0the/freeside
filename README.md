@@ -4,6 +4,13 @@ Freeside is a Rust-based model router for Splash with a JavaScript web interface
 It provides HTTP, SQLite persistence, role-based access, an OpenAI-compatible
 chat endpoint, and administration APIs for users, API keys, and models.
 
+The web GUI includes live status, per-model and time-range statistics, Splash
+logs, dependency information, chat, user/API-key administration, and full model
+catalog management (add from presets, rename, default selection, download and
+cancel, model switch, LoRA download, tombstone removal, and confirmed deletion
+of weights of removed models). Generation defaults and LoRA settings are stored
+with each model and applied to chat requests.
+
 ## Local setup
 
 Set the initial administrator credentials and the initial Splash model in the environment:
@@ -42,8 +49,8 @@ child process and is not persisted in the repository or database.
 ## Roles
 
 - `admin`: all functions, including user, API-key, and model administration.
-- `api`: OpenAI-compatible API access and chat.
-- `chat`: GUI chat only.
+- `api`: OpenAI-compatible API access, chat, status, and statistics.
+- `chat`: GUI chat, status, and statistics.
 
 Browser sessions use `HttpOnly` and `SameSite=Lax` cookies. Passwords are
 hashed with Argon2; API keys and session tokens are stored only as hashes.
@@ -54,9 +61,15 @@ hashed with Argon2; API keys and session tokens are stored only as hashes.
 - `POST /api/chat`
 - `POST /v1/chat/completions`
 - `GET /v1/models`
+- `GET /status`, `GET /v1/proxy/stats`, `GET /v1/proxy/log`, `GET /v1/proxy/deps`
 - `/api/admin/users`, `/api/admin/users/{id}/roles`
 - `/api/admin/api-keys`, `/api/admin/api-keys/{id}`
-- `/api/admin/models`, `/api/admin/models/{key}/default`
+- `GET /api/admin/catalog`, `GET /api/admin/models/presets`
+- `GET/POST /api/admin/models`, `PATCH/DELETE /api/admin/models/{key}`
+- `PUT /api/admin/models/{key}/default`
+- `POST/DELETE /api/admin/models/{key}/download`, `POST /api/admin/models/{key}/switch`
+- `GET /api/admin/models/{key}/lora`, `POST /api/admin/models/{key}/lora/download`
+- `DELETE /api/admin/models/{key}/weights`
 - `GET /health`
 
 ## Development
