@@ -36,8 +36,8 @@ carries the internal `key`.
 
 ## Model metadata
 
-`GET /v1/models` returns `id`, `object` and `name`, extended with
-OpenRouter-style metadata when known:
+`GET /v1/models` returns only locally available models. Each entry contains `id`,
+`object` and `name`, extended with OpenRouter-style metadata when known:
 
 - `context_length`
 - `architecture`: `modality`, `input_modalities`, `output_modalities`

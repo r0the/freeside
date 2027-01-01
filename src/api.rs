@@ -609,8 +609,26 @@ async fn public_models(
         }
     }
     let models = catalog::list(&pool).await?;
-    let data = models.iter().map(public_model_json).collect::<Vec<_>>();
+    let data = public_model_entries(&models, |model| {
+        manager.model_availability(&model.key, &model.hugging_face_id)
+    });
     Ok(Json(json!({"object": "list", "data": data})))
+}
+
+fn public_model_entries<F>(models: &[catalog::ModelInfo], availability: F) -> Vec<Value>
+where
+    F: Fn(&catalog::ModelInfo) -> Value,
+{
+    models
+        .iter()
+        .filter(|model| {
+            availability(model)
+                .get("localAvailable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .map(public_model_json)
+        .collect()
 }
 
 /// Maps a catalog model to the OpenAI-compatible model entry, extended with
@@ -1167,6 +1185,34 @@ mod tests {
             stats,
         ));
         let _router = router(pool, manager);
+    }
+
+    #[test]
+    fn public_model_entries_exclude_unavailable_models() {
+        let models = ["available", "missing", "unknown"]
+            .into_iter()
+            .map(|id| catalog::ModelInfo {
+                key: id.into(),
+                id: id.into(),
+                hugging_face_id: format!("org/{id}"),
+                name: id.into(),
+                is_default: false,
+                generation_defaults: None,
+                lora: None,
+                capabilities: None,
+                max_completion_tokens: None,
+                created_at: None,
+            })
+            .collect::<Vec<_>>();
+
+        let entries = public_model_entries(&models, |model| match model.key.as_str() {
+            "available" => json!({"state": "available", "localAvailable": true}),
+            "missing" => json!({"state": "missing", "localAvailable": false}),
+            _ => json!({"state": "unknown"}),
+        });
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "available");
     }
 
     #[test]

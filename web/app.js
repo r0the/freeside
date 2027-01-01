@@ -408,49 +408,6 @@ function addBadge(parent, text, tone = "") {
   parent.append(makeElement("span", `badge${tone ? ` badge-${tone}` : ""}`, text));
 }
 
-function renderStatusModels(models) {
-  const container = byId("status-models");
-  container.replaceChildren();
-  if (!Array.isArray(models) || models.length === 0) {
-    container.append(makeElement("div", "empty-state", "No proxy models reported."));
-    return;
-  }
-
-  const table = makeElement("table", "data-table");
-  const header = makeElement("thead");
-  const headerRow = makeElement("tr");
-  for (const label of ["Model", "Key", "State", "Availability", "Flags"]) {
-    headerRow.append(makeElement("th", "", label));
-  }
-  header.append(headerRow);
-  const body = makeElement("tbody");
-  for (const model of models) {
-    const row = makeElement("tr");
-    const nameCell = makeElement("td");
-    nameCell.append(makeElement("strong", "", modelName(model)));
-    const identifiers = [
-      model.id ? `Model ID: ${model.id}` : "",
-      model.huggingFaceId && model.huggingFaceId !== model.id ? `Hugging Face ID: ${model.huggingFaceId}` : "",
-    ].filter(Boolean);
-    if (identifiers.length) nameCell.append(makeElement("small", "", identifiers.join(" · ")));
-    row.append(nameCell);
-    row.append(makeElement("td", "", modelKey(model)));
-    row.append(makeElement("td", "", formatValue(model.state)));
-    const availabilityCell = makeElement("td");
-    renderAvailability(availabilityCell, model.availability);
-    row.append(availabilityCell);
-    const flags = makeElement("td");
-    if (model.current) addBadge(flags, "current", "primary");
-    if (model.default) addBadge(flags, "default", "success");
-    if (model.active) addBadge(flags, "active", "success");
-    if (!flags.children.length) flags.textContent = "—";
-    row.append(flags);
-    body.append(row);
-  }
-  table.append(header, body);
-  container.append(table);
-}
-
 function renderRequestGroup(container, title, value, count) {
   const group = makeElement("div", "request-group");
   group.append(makeElement("h3", "", title));
@@ -564,7 +521,6 @@ function renderStatus(data) {
     makeSummaryCard("Uptime", formatUptime(proxy.uptimeMs), proxy.proxyStartedAt ? `Started ${formatDate(proxy.proxyStartedAt)}` : ""),
   );
 
-  renderStatusModels(proxy.models);
   renderDefinitionList(byId("status-details"), {
     Version: proxy.version,
     Phase: proxy.phase,
