@@ -1,7 +1,16 @@
 <script setup>
 import { computed } from 'vue'
-import { availabilityInfo, formatValue } from '../format'
-import { capabilityItems, isActiveModel, isDefaultModel, modelKey, modelName } from '../model'
+import { availabilityInfo } from '../format'
+import {
+  capabilityItems,
+  generationDetails,
+  isActiveModel,
+  isDefaultModel,
+  loraDetails,
+  modelKey,
+  modelName,
+} from '../model'
+import CapabilityIcon from './CapabilityIcon.vue'
 import UiBadge from './UiBadge.vue'
 import UiButton from './UiButton.vue'
 import UiProgress from './UiProgress.vue'
@@ -14,6 +23,17 @@ const emit = defineEmits(['action'])
 const key = computed(() => modelKey(props.model))
 const availability = computed(() => availabilityInfo(props.model.availability))
 const capabilities = computed(() => capabilityItems(props.model))
+const generation = computed(() => generationDetails(props.model))
+const lora = computed(() => loraDetails(props.model))
+const stateLabel = computed(() => {
+  const value = props.model.state
+  if (typeof value === 'string' || typeof value === 'number') return String(value)
+  if (value && typeof value === 'object') {
+    const label = value.label || value.state
+    return typeof label === 'string' || typeof label === 'number' ? String(label) : 'Unknown'
+  }
+  return ''
+})
 const progress = computed(() => {
   const download = props.model.availability?.download
   if (!download) return null
@@ -39,17 +59,19 @@ const preparing = computed(() => ['checking', 'downloading', 'finalizing', 'canc
 <template>
   <article class="model-card" :class="{ 'public-model-card': !admin }">
     <div class="model-card-header">
-      <div>
+      <div class="model-identity">
         <h3>{{ modelName(model) }}</h3>
-        <p v-if="admin">Key: {{ key }}</p>
-        <p v-if="model.id">Model ID: {{ model.id }}</p>
-        <p v-if="model.huggingFaceId">Hugging Face ID: {{ model.huggingFaceId }}</p>
+        <div v-if="admin" class="model-identifiers">
+          <span v-if="key" class="model-identifier"><span>Key</span><code>{{ key }}</code></span>
+          <span v-if="model.id" class="model-identifier"><span>API ID</span><code>{{ model.id }}</code></span>
+          <span v-if="model.huggingFaceId" class="model-identifier"><span>Hugging Face</span><code>{{ model.huggingFaceId }}</code></span>
+        </div>
       </div>
       <div class="model-badges">
         <UiBadge v-if="isDefaultModel(model)" text="Default" tone="success" />
         <UiBadge v-if="!isActiveModel(model)" text="Inactive" tone="warning" />
         <UiBadge :text="availability.label" :tone="availability.tone" />
-        <UiBadge v-if="model.state" :text="formatValue(model.state)" tone="warning" />
+        <UiBadge v-if="stateLabel" :text="stateLabel" tone="warning" />
         <small v-if="availability.error">{{ availability.error }}</small>
       </div>
     </div>
@@ -59,17 +81,31 @@ const preparing = computed(() => ['checking', 'downloading', 'finalizing', 'canc
       :label="availability.download.file || availability.download.repo || 'Downloading…'"
       :detail="progressDetail"
     />
-    <div v-if="admin && (model.generationDefaults || model.lora)" class="model-meta">
-      <div v-if="model.generationDefaults">Generation: {{ formatValue(model.generationDefaults) }}</div>
-      <div v-if="model.lora">LoRA: {{ formatValue(model.lora) }}</div>
+    <div v-if="admin && (generation.length || lora.length)" class="model-meta">
+      <div v-if="generation.length" class="model-meta-item">
+        <span class="model-meta-label">Generation</span>
+        <span class="model-meta-values"><span v-for="detail in generation" :key="detail" class="model-meta-value">{{ detail }}</span></span>
+      </div>
+      <div v-if="lora.length" class="model-meta-item">
+        <span class="model-meta-label">LoRA</span>
+        <span class="model-meta-values"><span v-for="detail in lora" :key="detail" class="model-meta-value">{{ detail }}</span></span>
+      </div>
     </div>
-    <section class="capabilities">
-      <h4>Capabilities</h4>
+    <section class="capabilities" aria-label="Capabilities">
       <div v-if="!capabilities.length" class="capability-empty">No capabilities reported.</div>
       <div v-else class="capability-grid">
-        <div v-for="item in capabilities" :key="item.label" class="capability-item">
-          <span class="capability-icon-wrap" aria-hidden="true">◇</span>
-          <span class="capability-copy"><span class="capability-label">{{ item.label }}</span><span class="capability-value">{{ item.value }}</span></span>
+        <div v-for="item in capabilities" :key="item.label" class="capability-item" :class="`capability-${item.kind}`">
+          <span class="capability-icon-wrap" aria-hidden="true"><CapabilityIcon :kind="item.kind" /></span>
+          <span class="capability-copy">
+            <span class="capability-label">{{ item.label }}</span>
+            <span v-if="item.modes?.length" class="capability-modes">
+              <span v-for="mode in item.modes" :key="mode" class="capability-mode">
+                <CapabilityIcon :kind="item.kind" :mode="mode" />
+                <span>{{ mode }}</span>
+              </span>
+            </span>
+            <span v-else class="capability-value">{{ item.value }}</span>
+          </span>
         </div>
       </div>
     </section>

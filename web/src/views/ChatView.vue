@@ -35,9 +35,7 @@ watch(() => state.messages.length, async () => {
   <section class="view" aria-labelledby="chat-title">
     <div class="view-header">
       <div>
-        <p class="eyebrow">Workspace</p>
         <h1 id="chat-title">Chat</h1>
-        <p class="view-description">Start a conversation with your configured model.</p>
       </div>
       <span class="view-badge">Splash</span>
     </div>

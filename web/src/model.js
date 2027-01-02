@@ -17,28 +17,32 @@ export function isActiveModel(model) {
   return model?.active !== false && model?.isActive !== false && model?.is_active !== false
 }
 
+function modalityList(value) {
+  if (Array.isArray(value)) return value.flatMap(modalityList)
+  if (typeof value !== 'string') return []
+  return value.split(/[+,\s]+/).map((part) => part.trim()).filter(Boolean)
+}
+
 export function capabilityItems(model) {
   const stored = model.capabilities && typeof model.capabilities === 'object' ? model.capabilities : {}
   const architecture = model.architecture && typeof model.architecture === 'object' ? model.architecture : {}
   const reasoning = model.reasoning ?? stored.reasoning ?? null
   const modalityParts = String(architecture.modality || '').split('->')
-  const inputModalities = architecture.input_modalities || stored.inputModalities || stored.input_modalities
-    || (modalityParts[0] ? modalityParts[0].split('+') : [])
-  const outputModalities = architecture.output_modalities
-    || (modalityParts[1] ? modalityParts[1].split('+') : [])
+  const inputModalities = modalityList(architecture.input_modalities || stored.inputModalities || stored.input_modalities || modalityParts[0])
+  const outputModalities = modalityList(architecture.output_modalities || modalityParts[1])
   const contextLength = model.context_length ?? model.top_provider?.context_length
     ?? stored.contextLength ?? stored.context_length
   const maxCompletionTokens = model.top_provider?.max_completion_tokens ?? model.maxCompletionTokens
   const items = []
-  const add = (kind, label, value) => {
+  const add = (kind, label, value, modes = []) => {
     if (value !== undefined && value !== null && value !== '' && (!Array.isArray(value) || value.length)) {
-      items.push({ kind, label, value: Array.isArray(value) ? value.join(', ') : String(value) })
+      items.push({ kind, label, value: Array.isArray(value) ? value.join(', ') : String(value), modes })
     }
   }
 
   add('context', 'Context', contextLength == null ? null : `${formatTokens(contextLength)} tokens`)
-  add('input', 'Input', inputModalities.length ? inputModalities.join(' + ') : null)
-  add('output', 'Output', outputModalities.length ? outputModalities.join(' + ') : null)
+  add('input', 'Input', inputModalities.length ? inputModalities.join(' + ') : null, inputModalities)
+  add('output', 'Output', outputModalities.length ? outputModalities.join(' + ') : null, outputModalities)
 
   if (reasoning && typeof reasoning === 'object') {
     const parts = []
@@ -53,6 +57,31 @@ export function capabilityItems(model) {
   add('parameters', 'Parameters', model.supported_parameters || [])
   add('completion', 'Max completion', maxCompletionTokens == null ? null : `${formatTokens(maxCompletionTokens)} tokens`)
   return items
+}
+
+function detail(label, value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'object') return null
+  return `${label}: ${value}`
+}
+
+export function generationDetails(model) {
+  const generation = model?.generationDefaults
+  if (!generation || typeof generation !== 'object' || Array.isArray(generation)) return []
+  return [
+    detail('Temperature', generation.temperature),
+    detail('Top P', generation.topP),
+    detail('Top K', generation.topK),
+  ].filter(Boolean)
+}
+
+export function loraDetails(model) {
+  const lora = model?.lora
+  if (!lora || typeof lora !== 'object' || Array.isArray(lora)) return []
+  return [
+    detail('ID', lora.id),
+    detail('Revision', lora.revision),
+    detail('Path', lora.path),
+  ].filter(Boolean)
 }
 
 export function numberOrNull(value) {

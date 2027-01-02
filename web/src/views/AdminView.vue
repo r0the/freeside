@@ -75,9 +75,7 @@ function deleteKey(key) {
   <section class="view" aria-labelledby="admin-title">
     <div class="view-header">
       <div>
-        <p class="eyebrow">Access control</p>
         <h1 id="admin-title">Administration</h1>
-        <p class="view-description">Manage users, roles, and API keys.</p>
       </div>
       <UiButton variant="secondary" @click="refresh">Refresh</UiButton>
     </div>

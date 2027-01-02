@@ -23,8 +23,7 @@ function openChange(open) {
     :description="state.confirm.message"
     @update:open="openChange"
   >
-    <div class="dialog-body">
-      <p class="eyebrow">Please confirm</p>
+    <div class="confirm-content">
       <label v-if="state.confirm.requireKey" for="confirm-key">
         Type <code>{{ state.confirm.requireKey }}</code> to confirm
         <input id="confirm-key" v-model="state.confirm.key" autocomplete="off">

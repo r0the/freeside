@@ -47,9 +47,7 @@ watch(() => state.statusRange, () => {
   <section class="view" aria-labelledby="status-title">
     <div class="view-header">
       <div>
-        <p class="eyebrow">Observability</p>
         <h1 id="status-title">Status</h1>
-        <p class="view-description">Live router, memory, statistics, and request information.</p>
       </div>
       <div class="header-controls">
         <UiSelect v-model="state.statusRange" label="Range" :options="rangeOptions" />

@@ -162,50 +162,77 @@ async function submit() {
 <template>
   <UiDialog
     :open="dialogOpen"
-    :title="isEdit ? 'Edit model' : 'Add a model'"
-    description="Catalog entry"
+    :title="isEdit ? 'Edit model' : 'Add model'"
     wide
     @update:open="openChange"
   >
-    <form class="dialog-body stack-form" @submit.prevent="submit">
-      <p class="eyebrow">Catalog entry</p>
-      <div v-if="isEdit" class="form-grid">
-        <span class="form-label">Key</span><code class="readonly-value">{{ modelKey(state.editingModel) || '—' }}</code>
-        <span class="form-label">Hugging Face ID</span><code class="readonly-value">{{ huggingFaceId }}</code>
+    <form class="model-form" @submit.prevent="submit">
+      <div v-if="isEdit" class="dialog-identity">
+        <div class="dialog-identity-item">
+          <span class="form-label">Key</span>
+          <code class="readonly-value">{{ modelKey(state.editingModel) || '—' }}</code>
+        </div>
+        <div class="dialog-identity-item">
+          <span class="form-label">Hugging Face ID</span>
+          <code class="readonly-value">{{ huggingFaceId }}</code>
+        </div>
       </div>
-      <div v-else class="form-grid">
-        <label for="model-family">Model</label>
-        <UiSelect id="model-family" v-model="form.family" :options="familyOptions" placeholder="Choose a model…" required />
-        <template v-if="showFormat">
-          <label for="model-format">Format</label>
-          <UiSelect id="model-format" v-model="form.format" :options="formatOptions" placeholder="Choose a format…" required />
-        </template>
-        <label for="model-variant">Variant</label>
-        <UiSelect id="model-variant" v-model="form.variant" :options="variantOptions" placeholder="Choose a variant…" required />
-        <span class="form-label">Hugging Face ID</span><code class="readonly-value">{{ huggingFaceId }}</code>
+
+      <section v-else class="form-section" aria-labelledby="model-source-title">
+        <h3 id="model-source-title">Model source</h3>
+        <div class="form-grid">
+          <label for="model-family">Model</label>
+          <UiSelect id="model-family" v-model="form.family" :options="familyOptions" placeholder="Choose a model…" required />
+          <template v-if="showFormat">
+            <label for="model-format">Format</label>
+            <UiSelect id="model-format" v-model="form.format" :options="formatOptions" placeholder="Choose a format…" required />
+          </template>
+          <label for="model-variant">Variant</label>
+          <UiSelect id="model-variant" v-model="form.variant" :options="variantOptions" placeholder="Choose a variant…" required />
+          <span class="form-label">Hugging Face ID</span><code class="readonly-value">{{ huggingFaceId }}</code>
+        </div>
+      </section>
+
+      <section class="form-section" aria-labelledby="model-settings-title">
+        <h3 id="model-settings-title">Model settings</h3>
+        <div class="form-grid">
+          <label for="model-id">Model ID <span class="label-hint">{{ isEdit ? 'OpenAI API' : 'Optional' }}</span></label>
+          <input id="model-id" v-model="form.id" name="id" :placeholder="isEdit ? 'OpenAI model id' : 'Defaults to Hugging Face ID'" :required="isEdit">
+          <label for="model-name">Display name</label>
+          <input id="model-name" v-model="form.name" name="name" placeholder="Model name" required>
+        </div>
+      </section>
+
+      <section class="form-section" aria-labelledby="generation-title">
+        <h3 id="generation-title">Generation</h3>
+        <div class="form-grid">
+          <label for="model-temperature">Temperature</label>
+          <input id="model-temperature" v-model="form.temperature" name="temperature" type="number" step="any" min="0" max="2" placeholder="Default">
+          <label for="model-top-p">Top P</label>
+          <input id="model-top-p" v-model="form.topP" name="topP" type="number" step="any" min="0" max="1" placeholder="Default">
+          <label for="model-top-k">Top K</label>
+          <input id="model-top-k" v-model="form.topK" name="topK" type="number" step="1" min="0" placeholder="Default">
+          <label for="model-max-completion-tokens">Max completion tokens</label>
+          <input id="model-max-completion-tokens" v-model="form.maxCompletionTokens" name="maxCompletionTokens" type="number" step="1" min="1" placeholder="Optional">
+        </div>
+      </section>
+
+      <section class="form-section" aria-labelledby="lora-settings-title">
+        <h3 id="lora-settings-title">LoRA</h3>
+        <div class="form-grid">
+          <label for="model-lora-id">LoRA ID</label>
+          <input id="model-lora-id" v-model="form.loraId" name="loraId" placeholder="Optional">
+          <label for="model-lora-revision">Revision</label>
+          <input id="model-lora-revision" v-model="form.loraRevision" name="loraRevision" placeholder="Optional">
+          <label for="model-lora-path">Path</label>
+          <input id="model-lora-path" v-model="form.loraPath" name="loraPath" placeholder="Optional">
+        </div>
+      </section>
+
+      <div class="dialog-options">
+        <UiCheckbox v-model="form.active" label="Active" />
+        <UiCheckbox v-model="form.default" label="Default model" />
       </div>
-      <div class="form-grid">
-        <label for="model-id">Model ID <span class="label-hint">{{ isEdit ? 'OpenAI API' : 'OpenAI API · defaults to Hugging Face ID' }}</span></label>
-        <input id="model-id" v-model="form.id" name="id" :placeholder="isEdit ? 'OpenAI model id' : 'Optional'" :required="isEdit">
-        <label for="model-name">Display name</label>
-        <input id="model-name" v-model="form.name" name="name" placeholder="Model name" required>
-        <label for="model-temperature">Temperature</label>
-        <input id="model-temperature" v-model="form.temperature" name="temperature" type="number" step="any" min="0" max="2" placeholder="Default">
-        <label for="model-top-p">Top P</label>
-        <input id="model-top-p" v-model="form.topP" name="topP" type="number" step="any" min="0" max="1" placeholder="Default">
-        <label for="model-top-k">Top K</label>
-        <input id="model-top-k" v-model="form.topK" name="topK" type="number" step="1" min="0" placeholder="Default">
-        <label for="model-max-completion-tokens">Max completion tokens <span class="label-hint">OpenAI API</span></label>
-        <input id="model-max-completion-tokens" v-model="form.maxCompletionTokens" name="maxCompletionTokens" type="number" step="1" min="1" placeholder="Optional">
-        <label for="model-lora-id">LoRA ID</label>
-        <input id="model-lora-id" v-model="form.loraId" name="loraId" placeholder="Optional">
-        <label for="model-lora-revision">LoRA revision</label>
-        <input id="model-lora-revision" v-model="form.loraRevision" name="loraRevision" placeholder="Optional">
-        <label for="model-lora-path">LoRA path</label>
-        <input id="model-lora-path" v-model="form.loraPath" name="loraPath" placeholder="Optional">
-      </div>
-      <UiCheckbox v-model="form.active" label="Active (visible in /v1/models and accepted for chat)" />
-      <UiCheckbox v-model="form.default" label="Make this the default model" />
       <div class="dialog-actions">
         <UiButton type="button" variant="secondary" @click="closeModelDialogs">Cancel</UiButton>
         <UiButton type="submit" variant="primary">{{ isEdit ? 'Save changes' : 'Add model' }}</UiButton>

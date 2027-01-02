@@ -6,6 +6,7 @@ import UiDefinitionList from './UiDefinitionList.vue'
 import UiProgress from './UiProgress.vue'
 import UiSummaryCard from './UiSummaryCard.vue'
 import UiDialog from './UiDialog.vue'
+import ModelCard from './ModelCard.vue'
 
 describe('reusable UI components', () => {
   it('renders button variants and emits clicks', async () => {
@@ -35,6 +36,30 @@ describe('reusable UI components', () => {
     expect(wrapper.text()).toContain('nested')
     expect(wrapper.text()).toContain('<safe>')
     expect(wrapper.find('safe').exists()).toBe(false)
+  })
+
+  it('renders readable model metadata and modality icons', () => {
+    const wrapper = mount(ModelCard, {
+      props: {
+        admin: true,
+        model: {
+          key: 'model-1',
+          id: 'org/model',
+          huggingFaceId: 'org/model',
+          name: 'Model',
+          active: true,
+          default: false,
+          availability: { state: 'available' },
+          architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
+          generationDefaults: { temperature: 0.7 },
+          lora: { id: 'adapter' },
+        },
+      },
+    })
+    expect(wrapper.findAll('.capability-mode')).toHaveLength(3)
+    expect(wrapper.findAll('.capability-mode svg')).toHaveLength(3)
+    expect(wrapper.text()).toContain('Temperature: 0.7')
+    expect(wrapper.text()).not.toContain('{"temperature"')
   })
 
   it('renders an accessible reka-ui dialog', async () => {

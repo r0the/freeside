@@ -38,25 +38,14 @@ onMounted(() => {
 
 <template>
   <div class="app-shell">
-    <header class="topbar">
-      <div class="brand" aria-label="Freeside">
-        <span class="brand-mark" aria-hidden="true">F</span>
-        <span class="brand-copy"><strong>Freeside</strong><small>Model router</small></span>
-      </div>
-      <span class="panel-caption" title="Freeside version">{{ versionLabel }}</span>
-      <div class="status-message" role="status" aria-live="polite">{{ state.statusMessage }}</div>
-      <UiButton v-if="state.user" id="logout-button" variant="ghost" @click="signOut">Sign out</UiButton>
-    </header>
-
     <main>
-      <LoginView v-if="!state.user" />
+      <LoginView v-if="!state.user" :version="versionLabel" />
       <section v-else id="app-section">
         <div class="app-layout">
           <aside class="sidebar">
-            <div class="user-card">
-              <span class="user-card-label">Signed in as</span>
-              <strong>{{ state.user.name }}</strong>
-              <span class="user-roles">{{ state.user.roles.join(' · ') }}</span>
+            <div class="brand sidebar-brand" aria-label="Freeside">
+              <span class="brand-mark" aria-hidden="true">F</span>
+              <span class="brand-copy"><strong>Freeside</strong><small>{{ versionLabel }}</small></span>
             </div>
             <nav class="main-nav" aria-label="Main navigation">
               <button
@@ -73,10 +62,21 @@ onMounted(() => {
                 <span>{{ item.label }}</span>
               </button>
             </nav>
-            <div class="sidebar-footer"><span class="session-dot" aria-hidden="true"></span>Secure session</div>
+            <div class="sidebar-footer">
+              <div class="user-card">
+                <span class="user-card-label">Signed in as</span>
+                <strong>{{ state.user.name }}</strong>
+                <span class="user-roles">{{ state.user.roles.join(' · ') }}</span>
+                <div class="user-card-footer">
+                  <span class="session-status"><span class="session-dot" aria-hidden="true"></span>Secure session</span>
+                  <UiButton id="logout-button" size="small" variant="ghost" @click="signOut">Sign out</UiButton>
+                </div>
+              </div>
+            </div>
           </aside>
 
           <div class="workspace">
+            <div class="status-message workspace-status" role="status" aria-live="polite">{{ state.statusMessage }}</div>
             <ChatView v-show="state.view === 'chat'" />
             <StatusView v-show="state.view === 'status'" />
             <StatisticsView v-show="state.view === 'statistics'" />

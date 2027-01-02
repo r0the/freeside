@@ -67,22 +67,22 @@ function handleOpenChange(open) {
         :style="contentStyle"
         v-bind="props.description ? {} : { 'aria-describedby': undefined }"
       >
-        <div class="dialog-body">
-          <div class="panel-heading">
-            <div>
-              <DialogTitle>{{ props.title }}</DialogTitle>
-              <DialogDescription v-if="props.description" class="panel-caption">
-                {{ props.description }}
-              </DialogDescription>
-            </div>
-            <DialogClose
-              class="button button-ghost button-small"
-              type="button"
-              aria-label="Close dialog"
-            >
-              <span aria-hidden="true">×</span>
-            </DialogClose>
+        <div class="dialog-header">
+          <div class="dialog-heading">
+            <DialogTitle class="dialog-title">{{ props.title }}</DialogTitle>
+            <DialogDescription v-if="props.description" class="dialog-description">
+              {{ props.description }}
+            </DialogDescription>
           </div>
+          <DialogClose
+            class="dialog-close"
+            type="button"
+            aria-label="Close dialog"
+          >
+            <span aria-hidden="true">×</span>
+          </DialogClose>
+        </div>
+        <div class="dialog-body">
           <slot />
           <div v-if="$slots.footer" class="dialog-actions">
             <slot name="footer" :close="closeDialog" />

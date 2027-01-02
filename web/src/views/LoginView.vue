@@ -3,6 +3,10 @@ import { reactive } from 'vue'
 import UiButton from '../components/UiButton.vue'
 import { login, state } from '../store'
 
+defineProps({
+  version: { type: String, default: '' },
+})
+
 const form = reactive({ username: '', password: '' })
 
 async function submit() {
@@ -19,9 +23,12 @@ async function submit() {
   <section class="login-section" aria-labelledby="login-title">
     <div class="login-card">
       <div class="login-intro">
-        <p class="eyebrow">Welcome back</p>
-        <h1 id="login-title">Your models, in one place.</h1>
-        <p>Sign in to chat, monitor the router, and manage your model catalog.</p>
+        <div class="brand login-brand" aria-label="Freeside">
+          <span class="brand-mark" aria-hidden="true">F</span>
+          <span class="brand-copy"><strong>Freeside</strong></span>
+        </div>
+        <h1 id="login-title">Sign in</h1>
+        <span class="login-version">{{ version }}</span>
       </div>
       <form class="stack-form" @submit.prevent="submit">
         <label for="login-username">Username</label>
@@ -31,6 +38,7 @@ async function submit() {
         <UiButton type="submit" variant="primary" :disabled="state.loginPending">
           {{ state.loginPending ? 'Signing in…' : 'Sign in' }}
         </UiButton>
+        <div class="status-message login-status" role="status" aria-live="polite">{{ state.statusMessage }}</div>
       </form>
     </div>
   </section>

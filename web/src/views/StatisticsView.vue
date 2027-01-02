@@ -30,9 +30,7 @@ watch(() => state.statsRange, () => {
   <section class="view" aria-labelledby="statistics-title">
     <div class="view-header">
       <div>
-        <p class="eyebrow">Insights</p>
         <h1 id="statistics-title">Statistics</h1>
-        <p class="view-description">Usage and generation metrics across your models.</p>
       </div>
       <div class="header-controls">
         <UiSelect v-model="state.statsRange" label="Range" :options="rangeOptions" />

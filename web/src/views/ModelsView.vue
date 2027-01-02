@@ -25,9 +25,6 @@ const admin = computed(isAdmin)
 const catalog = computed(() => state.catalog || { models: [], removed: [], defaultModel: null })
 const models = computed(() => admin.value ? catalog.value.models : state.publicModels)
 const catalogTitle = computed(() => admin.value ? 'Model catalog' : 'Available models')
-const description = computed(() => admin.value
-  ? 'Configure model IDs, generation defaults, downloads, and LoRAs.'
-  : 'Locally available models and their capabilities from /v1/models.')
 const catalogMeta = computed(() => admin.value
   ? `${catalog.value.models.length} model(s)${catalog.value.defaultModel ? ` · Default: ${catalog.value.defaultModel}` : ''}`
   : `${models.value.length} available model(s) · /v1/models`)
@@ -94,9 +91,7 @@ function closeLora() {
   <section class="view" aria-labelledby="models-title">
     <div class="view-header">
       <div>
-        <p class="eyebrow">Catalog</p>
         <h1 id="models-title">Models</h1>
-        <p class="view-description">{{ description }}</p>
       </div>
       <div class="header-controls">
         <UiButton v-if="admin" variant="primary" @click="openAddModel">Add model</UiButton>
