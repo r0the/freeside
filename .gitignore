@@ -9,3 +9,5 @@
 *.key
 *.pem
 *.crt
+/web/node_modules
+/web/src/node_modules

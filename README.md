@@ -1,6 +1,6 @@
 # Freeside
 
-Freeside is a Rust-based model router for Splash with a JavaScript web interface.
+Freeside is a Rust-based model router for Splash with a Vue 3 and reka-ui web interface.
 It provides HTTP, SQLite persistence, role-based access, an OpenAI-compatible
 chat endpoint, and administration APIs for users, API keys, and models.
 
@@ -158,6 +158,20 @@ cargo fmt --check
 cargo test
 cargo build --bin freeside
 ```
+
+The web interface uses Vue 3, reka-ui and Vite. Its source lives in `web/src`;
+the generated browser assets are emitted into the existing `web` directory so
+the Rust static file server does not need a separate asset route.
+
+```sh
+cd web
+npm ci
+npm run dev    # Vite development server
+npm test       # Vitest unit and component tests
+npm run build  # production assets for the Rust server
+```
+
+Node.js 22.13 or newer is required for the frontend toolchain.
 
 The release build intentionally builds only `freeside`; Splash is not bundled.
 `src/bin/fake_splash.rs` remains a controllable upstream test double for local
