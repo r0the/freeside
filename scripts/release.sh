@@ -232,7 +232,7 @@ if [[ "$dry_run" == true ]]; then
     cat <<EOF
 Dry run: ${bump} ${current_version} -> ${new_version}
 Tag: ${tag}
-Es wurden keine Dateien oder Git-Refs verändert.
+Es wurden keine Dateien oder Git-Refs verändert und der Server wurde nicht beendet.
 Geplante Aktionen: Cargo-Version aktualisieren, Tests/Release-Build,
 Versionscommit auf main, Tag und Push, Deployment und Server-Neustart.
 Deployment-Skript: ${deploy_script:-<nicht konfiguriert>}
@@ -263,10 +263,10 @@ git push "$remote" "$tag"
 
 FREESIDE_DEPLOY_DIR="$deploy_dir" \
 FREESIDE_LAUNCH_AGENT_PATH="$launch_agent_path" \
-    "$deploy_script" "$binary" "$new_version"
+FREESIDE_RESTART_COMMAND="$restart_command" \
 FREESIDE_VERSION="$new_version" \
 FREESIDE_TAG="$tag" \
 FREESIDE_BINARY="$binary" \
-    bash -c "$restart_command"
+    "$deploy_script" "$binary" "$new_version"
 
 printf 'Release %s erfolgreich deployed.\n' "$tag"

@@ -147,9 +147,14 @@ rendered from `FREESIDE_DATABASE_URL`, `FREESIDE_SPLASH_COMMAND`,
 `FREESIDE_TUNNEL_ALLOWED_CIDRS`. Values not provided through the environment are
 preserved from an existing installed LaunchAgent before falling back to
 defaults, so a deployment keeps machine-specific paths and tunnel settings.
-Tunnel settings are omitted unless both tunnel values are provided. The release
-script reloads the agent with `bootout` and `bootstrap` before restarting it, so
-a changed plist is actually loaded.
+Tunnel settings are omitted unless both tunnel values are provided. The
+deployment script validates and stages the binary, web assets and LaunchAgent
+before replacing the running installation. Only then does it reload the agent
+with `bootout` and `bootstrap`. If activation, restart or the post-restart
+health check fails, it restores the previous files and restarts the previous
+service. `scripts/deploy.sh BINARY VERSION --dry-run` validates everything
+without changing files or stopping the server; `scripts/release.sh` dry-runs
+also never touch the running server.
 
 ## Development
 
