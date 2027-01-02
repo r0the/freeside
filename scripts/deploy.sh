@@ -122,11 +122,20 @@ if [[ -z "$tunnel_listen" && -n "$tunnel_allowed" ]]; then
     exit 1
 fi
 
+web_source="${ROOT_DIR}/web"
+if [[ ! -f "${web_source}/index.html" || ! -f "${web_source}/app.js" || ! -d "${web_source}/assets" ]]; then
+    printf 'Fehler: gebaute Web-Assets fehlen in %s (zuerst "cd web && npm run build" ausführen).\n' "$web_source" >&2
+    exit 1
+fi
+
 mkdir -p "$deploy_dir" "$log_dir" "$launch_agent_dir"
 target="${deploy_dir}/freeside"
+web_target="${deploy_dir}/web"
 binary_temporary="${target}.new.$$"
 agent_temporary="${launch_agent_path}.new.$$"
-trap 'rm -f "$binary_temporary" "$agent_temporary"' EXIT
+web_temporary="${web_target}.new.$$"
+web_backup="${web_target}.old.$$"
+trap 'rm -rf "$web_temporary"; rm -f "$binary_temporary" "$agent_temporary"' EXIT
 
 # Render the template with plistlib so paths are XML-escaped correctly.
 FREESIDE_RENDER_BINARY="$target" \
@@ -196,9 +205,21 @@ os.chmod(output_path, 0o644)
 PY
 
 install -m 0755 "$binary" "$binary_temporary"
+install -d "$web_temporary/assets"
+install -m 0644 "${web_source}/index.html" "${web_temporary}/index.html"
+install -m 0644 "${web_source}/app.js" "${web_temporary}/app.js"
+cp -R "${web_source}/assets/." "${web_temporary}/assets/"
 mv -f "$binary_temporary" "$target"
 mv -f "$agent_temporary" "$launch_agent_path"
+if [[ -e "$web_target" ]]; then
+    mv "$web_target" "$web_backup"
+    mv "$web_temporary" "$web_target"
+    rm -rf "$web_backup"
+else
+    mv "$web_temporary" "$web_target"
+fi
 trap - EXIT
 
 printf 'Deployed Freeside %s to %s\n' "$version" "$target"
+printf 'Deployed web assets to %s\n' "$web_target"
 printf 'Installed LaunchAgent %s\n' "$launch_agent_path"

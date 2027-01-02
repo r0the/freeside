@@ -51,7 +51,7 @@ bump=""
 deploy_script="${FREESIDE_DEPLOY_SCRIPT:-${ROOT_DIR}/scripts/deploy.sh}"
 deploy_dir="${FREESIDE_DEPLOY_DIR:-${HOME}/Library/Application Support/Freeside}"
 launch_agent_path="${FREESIDE_LAUNCH_AGENT_PATH:-${HOME}/Library/LaunchAgents/dev.freeside.plist}"
-restart_command="${FREESIDE_RESTART_COMMAND:-launchctl bootout \"gui/$(id -u)/dev.freeside\" 2>/dev/null || true; launchctl bootstrap \"gui/$(id -u)\" \"${launch_agent_path}\"}"
+restart_command="${FREESIDE_RESTART_COMMAND:-launchctl bootout \"gui/$(id -u)/dev.freeside\" 2>/dev/null || true; for ((i=0; i<25; i++)); do launchctl print \"gui/$(id -u)/dev.freeside\" >/dev/null 2>&1 || break; sleep 0.2; done; launchctl bootstrap \"gui/$(id -u)\" \"${launch_agent_path}\"}"
 remote="${FREESIDE_REMOTE:-origin}"
 dry_run=false
 
