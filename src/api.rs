@@ -1155,10 +1155,12 @@ async fn gui_chat(
     chat(request, pool, manager).await
 }
 
-fn enable_stream_usage(value: &mut Value) {
+fn prepare_stream_request(value: &mut Value) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
+    // Active request metrics need progress events as well as final usage.
+    object.insert("return_progress".into(), json!(true));
     let options = object.entry("stream_options").or_insert_with(|| json!({}));
     if options.is_null() {
         *options = json!({});
@@ -1186,7 +1188,7 @@ async fn chat(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let body = if streaming {
-        enable_stream_usage(&mut value);
+        prepare_stream_request(&mut value);
         serde_json::to_vec(&value).map_err(|_| ApiError::Internal)?
     } else {
         body.to_vec()
@@ -1352,17 +1354,19 @@ mod tests {
     }
 
     #[test]
-    fn streaming_requests_enable_usage_for_statistics() {
+    fn streaming_requests_enable_usage_and_progress() {
         let mut value = json!({
             "stream": true,
             "stream_options": {"include_usage": false, "other": "preserved"}
         });
-        enable_stream_usage(&mut value);
+        prepare_stream_request(&mut value);
+        assert_eq!(value["return_progress"], true);
         assert_eq!(value["stream_options"]["include_usage"], true);
         assert_eq!(value["stream_options"]["other"], "preserved");
 
         let mut value = json!({"stream": true, "stream_options": null});
-        enable_stream_usage(&mut value);
+        prepare_stream_request(&mut value);
+        assert_eq!(value["return_progress"], true);
         assert_eq!(value["stream_options"]["include_usage"], true);
     }
 

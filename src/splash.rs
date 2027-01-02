@@ -223,6 +223,8 @@ struct ActiveRequest {
     streaming: bool,
     prefill_stage: String,
     ttft_ms: Option<f64>,
+    tokens_in: Option<f64>,
+    cached_tokens: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -1300,6 +1302,8 @@ impl SplashManager {
                 }
                 .to_string(),
                 ttft_ms: None,
+                tokens_in: None,
+                cached_tokens: None,
             },
         );
         Ok((id, started))
@@ -1320,6 +1324,18 @@ impl SplashManager {
         {
             request.prefill_stage = "decoding".to_string();
             request.ttft_ms = Some(ttft_ms);
+        }
+    }
+
+    fn update_active_tokens(&self, id: u64, tokens_in: Option<f64>, cached_tokens: Option<f64>) {
+        let mut status = lock(&self.status);
+        if let Some(request) = status.active.get_mut(&id) {
+            if tokens_in.is_some() {
+                request.tokens_in = tokens_in;
+            }
+            if cached_tokens.is_some() {
+                request.cached_tokens = cached_tokens;
+            }
         }
     }
 
@@ -1616,8 +1632,8 @@ impl SplashManager {
                         "modelKey": request.model_key,
                         "startedAt": request.started_at,
                         "durationMs": duration_ms.round(),
-                        "tokensIn": null,
-                        "cachedTokens": null,
+                        "tokensIn": request.tokens_in.map(|value| value as i64),
+                        "cachedTokens": request.cached_tokens.map(|value| value as i64),
                         "streaming": request.streaming,
                         "ttftMs": request.ttft_ms,
                         "prefillStage": request.prefill_stage,
@@ -2424,13 +2440,25 @@ struct RequestObserver {
     timings: RequestTimings,
 }
 
+fn finite_number(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|value| value.is_finite())
+}
+
 fn token_count(usage: &Value, primary: &str, fallback: &str) -> Option<f64> {
-    [primary, fallback].into_iter().find_map(|key| {
-        usage
-            .get(key)
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite())
-    })
+    [primary, fallback]
+        .into_iter()
+        .find_map(|key| usage.get(key).and_then(finite_number))
+}
+
+fn cached_token_count(usage: &Value) -> Option<f64> {
+    [
+        usage.pointer("/prompt_tokens_details/cached_tokens"),
+        usage.pointer("/input_tokens_details/cached_tokens"),
+        usage.get("cache_read_input_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(finite_number)
 }
 
 fn update_usage(current: &mut Option<(Option<f64>, Option<f64>)>, response: &Value) {
@@ -2455,19 +2483,12 @@ fn update_usage(current: &mut Option<(Option<f64>, Option<f64>)>, response: &Val
 
 impl RequestObserver {
     fn push_chunk(&mut self, chunk: &[u8]) {
-        if self.first_byte_at.is_none() && !chunk.is_empty() {
-            let first_byte_at = Instant::now();
-            self.first_byte_at = Some(first_byte_at);
-            if self.streaming {
-                let ttft_ms = first_byte_at.duration_since(self.started).as_secs_f64() * 1000.0;
-                self.manager.mark_decoding(self.request_id, ttft_ms);
-            }
-        }
+        let mut mark_decoding = !self.streaming && !chunk.is_empty();
         if self.streaming {
             self.sse_buffer.extend_from_slice(chunk);
             while let Some(position) = self.sse_buffer.iter().position(|byte| *byte == b'\n') {
                 let line: Vec<u8> = self.sse_buffer.drain(..=position).collect();
-                self.process_sse_line(&line);
+                mark_decoding |= self.process_sse_line(&line);
             }
             if self.sse_buffer.len() > 512 * 1024 {
                 self.sse_buffer.clear();
@@ -2475,25 +2496,53 @@ impl RequestObserver {
         } else if self.json_buffer.len() < 4 * 1024 * 1024 {
             self.json_buffer.extend_from_slice(chunk);
         }
+        if mark_decoding && self.first_byte_at.is_none() {
+            let first_byte_at = Instant::now();
+            self.first_byte_at = Some(first_byte_at);
+            if self.streaming {
+                let ttft_ms = first_byte_at.duration_since(self.started).as_secs_f64() * 1000.0;
+                self.manager.mark_decoding(self.request_id, ttft_ms);
+            }
+        }
     }
 
-    fn process_sse_line(&mut self, line: &[u8]) {
+    fn process_sse_line(&mut self, line: &[u8]) -> bool {
         let text = String::from_utf8_lossy(line);
         let text = text.trim();
         let Some(data) = text.strip_prefix("data:") else {
-            return;
+            return false;
         };
         let data = data.trim();
         if data.is_empty() || data == "[DONE]" {
-            return;
+            return false;
         }
         if let Ok(value) = serde_json::from_str::<Value>(data) {
+            let mark_decoding =
+                value.get("prompt_progress").is_none() && value.get("usage").is_none();
             self.capture_response(&value);
+            return mark_decoding;
+        }
+        false
+    }
+
+    fn capture_active_tokens(&mut self, value: &Value) {
+        if let Some(progress) = value.get("prompt_progress") {
+            let tokens_in = progress.get("total").and_then(finite_number);
+            let cached_tokens = progress.get("cache").and_then(finite_number);
+            self.manager
+                .update_active_tokens(self.request_id, tokens_in, cached_tokens);
+        }
+        if let Some(usage) = value.get("usage") {
+            let tokens_in = token_count(usage, "prompt_tokens", "input_tokens");
+            let cached_tokens = cached_token_count(usage);
+            self.manager
+                .update_active_tokens(self.request_id, tokens_in, cached_tokens);
         }
     }
 
     fn capture_response(&mut self, value: &Value) {
         update_usage(&mut self.usage, value);
+        self.capture_active_tokens(value);
         self.timings.capture(value);
     }
 
@@ -2778,7 +2827,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_stream_byte_marks_prefill_as_decoding() {
+    async fn stream_observer_updates_status_and_token_metrics() {
         let pool = repair_pool().await;
         let stats = Arc::new(crate::stats::Stats::load(pool.clone()).await);
         let manager = Arc::new(SplashManager::new(
@@ -2820,12 +2869,30 @@ mod tests {
             timings: RequestTimings::default(),
         };
 
-        observer.push_chunk(b"data: {\"choices\":[]}\n");
+        observer.push_chunk(
+            b"data: {\"prompt_progress\":{\"total\":120,\"cache\":30,\"processed\":60}}\n",
+        );
 
+        let snapshot = manager.status_snapshot("session").await;
+        let request = &snapshot["proxy"]["active"][0];
+        assert_eq!(request["prefillStage"], "prefilling");
+        assert!(request["ttftMs"].is_null());
+        assert_eq!(request["tokensIn"], 120);
+        assert_eq!(request["cachedTokens"], 30);
+
+        observer.push_chunk(b"data: {\"choices\":[]}\n");
         let snapshot = manager.status_snapshot("session").await;
         let request = &snapshot["proxy"]["active"][0];
         assert_eq!(request["prefillStage"], "decoding");
         assert!(request["ttftMs"].is_number());
+
+        observer.push_chunk(
+            b"data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":45}}}\n",
+        );
+        let snapshot = manager.status_snapshot("session").await;
+        let request = &snapshot["proxy"]["active"][0];
+        assert_eq!(request["tokensIn"], 120);
+        assert_eq!(request["cachedTokens"], 45);
     }
 
     #[test]
