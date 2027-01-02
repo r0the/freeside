@@ -2424,6 +2424,35 @@ struct RequestObserver {
     timings: RequestTimings,
 }
 
+fn token_count(usage: &Value, primary: &str, fallback: &str) -> Option<f64> {
+    [primary, fallback].into_iter().find_map(|key| {
+        usage
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+    })
+}
+
+fn update_usage(current: &mut Option<(Option<f64>, Option<f64>)>, response: &Value) {
+    let Some(usage) = response.get("usage") else {
+        return;
+    };
+    let tokens_in = token_count(usage, "prompt_tokens", "input_tokens");
+    let tokens_out = token_count(usage, "completion_tokens", "output_tokens");
+    if tokens_in.is_none() && tokens_out.is_none() {
+        return;
+    }
+    let current = current.get_or_insert((None, None));
+    // Streaming APIs may send usage fields in separate events. Keep the last
+    // known value for each field instead of discarding the other one.
+    if let Some(value) = tokens_in {
+        current.0 = Some(value);
+    }
+    if let Some(value) = tokens_out {
+        current.1 = Some(value);
+    }
+}
+
 impl RequestObserver {
     fn push_chunk(&mut self, chunk: &[u8]) {
         if self.first_byte_at.is_none() && !chunk.is_empty() {
@@ -2464,19 +2493,7 @@ impl RequestObserver {
     }
 
     fn capture_response(&mut self, value: &Value) {
-        if let Some(usage) = value.get("usage") {
-            let tokens_in = usage
-                .get("prompt_tokens")
-                .or_else(|| usage.get("input_tokens"))
-                .and_then(Value::as_f64);
-            let tokens_out = usage
-                .get("completion_tokens")
-                .or_else(|| usage.get("output_tokens"))
-                .and_then(Value::as_f64);
-            if tokens_in.is_some() || tokens_out.is_some() {
-                self.usage = Some((tokens_in, tokens_out));
-            }
-        }
+        update_usage(&mut self.usage, value);
         self.timings.capture(value);
     }
 
@@ -2829,6 +2846,30 @@ mod tests {
         }));
         assert_eq!(timings.prefill_tok_per_sec, Some(100.0));
         assert_eq!(timings.decode_tok_per_sec, Some(40.0));
+    }
+
+    #[test]
+    fn captures_usage_aliases_and_partial_stream_events() {
+        let mut usage = None;
+        update_usage(
+            &mut usage,
+            &json!({"usage": {
+                "prompt_tokens": null,
+                "input_tokens": 120,
+                "completion_tokens": null,
+                "output_tokens": 8
+            }}),
+        );
+        assert_eq!(usage, Some((Some(120.0), Some(8.0))));
+
+        update_usage(&mut usage, &json!({"usage": {"completion_tokens": 12}}));
+        assert_eq!(usage, Some((Some(120.0), Some(12.0))));
+
+        update_usage(
+            &mut usage,
+            &json!({"usage": {"prompt_tokens": 140, "input_tokens": 130}}),
+        );
+        assert_eq!(usage, Some((Some(140.0), Some(12.0))));
     }
 
     #[test]

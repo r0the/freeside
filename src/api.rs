@@ -1155,6 +1155,21 @@ async fn gui_chat(
     chat(request, pool, manager).await
 }
 
+fn enable_stream_usage(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let options = object.entry("stream_options").or_insert_with(|| json!({}));
+    if options.is_null() {
+        *options = json!({});
+    }
+    if let Some(options) = options.as_object_mut() {
+        // Splash only includes usage in a stream when explicitly requested.
+        // Freeside needs it for the request statistics.
+        options.insert("include_usage".into(), json!(true));
+    }
+}
+
 async fn chat(
     request: Request,
     pool: SqlitePool,
@@ -1164,12 +1179,18 @@ async fn chat(
     let body = to_bytes(request.into_body(), 16 * 1024 * 1024)
         .await
         .map_err(|_| ApiError::BadRequest("Invalid or oversized request body".to_string()))?;
-    let value: serde_json::Value = serde_json::from_slice(&body)
+    let mut value: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| ApiError::BadRequest("Request body must be JSON".to_string()))?;
     let streaming = value
         .get("stream")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let body = if streaming {
+        enable_stream_usage(&mut value);
+        serde_json::to_vec(&value).map_err(|_| ApiError::Internal)?
+    } else {
+        body.to_vec()
+    };
     let requested = value.get("model").and_then(serde_json::Value::as_str);
     let model = catalog::resolve(&pool, requested)
         .await
@@ -1328,6 +1349,21 @@ mod tests {
         assert_eq!(create.active, Some(false));
         let update: UpdateModelRequest = serde_json::from_str(r#"{"active":false}"#).unwrap();
         assert_eq!(update.active, Some(false));
+    }
+
+    #[test]
+    fn streaming_requests_enable_usage_for_statistics() {
+        let mut value = json!({
+            "stream": true,
+            "stream_options": {"include_usage": false, "other": "preserved"}
+        });
+        enable_stream_usage(&mut value);
+        assert_eq!(value["stream_options"]["include_usage"], true);
+        assert_eq!(value["stream_options"]["other"], "preserved");
+
+        let mut value = json!({"stream": true, "stream_options": null});
+        enable_stream_usage(&mut value);
+        assert_eq!(value["stream_options"]["include_usage"], true);
     }
 
     #[test]
